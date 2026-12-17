@@ -1,4 +1,4 @@
-
+import subprocess
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -45,8 +45,7 @@ def scan_repository_endpoint(request: ScanRequest):
             status_code=400,
             detail=str(error),
         ) from error
-
-    except TimeoutError as error:
+    except subprocess.TimeoutExpired as error:
         raise HTTPException(
             status_code=504,
             detail="Repository validation timed out.",

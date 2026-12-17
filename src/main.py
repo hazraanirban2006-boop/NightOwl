@@ -3,6 +3,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.quality.scanner import scan_repository
+from src.reporting.report import generate_quality_report
 
 app = FastAPI(
     title="NightOwl",
@@ -38,7 +39,8 @@ def health_check():
 @app.post("/scan")
 def scan_repository_endpoint(request: ScanRequest):
     try:
-        return scan_repository(request.repository_path)
+        scan_result = scan_repository(request.repository_path)
+        return generate_quality_report(scan_result)
 
     except ValueError as error:
         raise HTTPException(

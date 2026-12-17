@@ -92,3 +92,24 @@ def test_exact_file_limit_is_not_truncated(tmp_path, monkeypatch):
 
     assert result["total_files"] == 2
     assert result["truncated"] is False
+def test_scanner_reports_python_quality_issues(tmp_path):
+    repo = create_git_repo(tmp_path / "quality-repo")
+
+    source_file = repo / "example.py"
+    source_file.write_text(
+        "# TODO: implement this feature\n"
+        "print('Hello NightOwl')\n",
+        encoding="utf-8",
+    )
+
+    result = scan_repository(str(repo))
+
+    assert len(result["quality_issues"]) >= 1
+
+    todo_issue = next(
+        issue
+        for issue in result["quality_issues"]
+        if issue["rule_id"] == "NW003"
+    )
+
+    assert todo_issue["file"] == "example.py"

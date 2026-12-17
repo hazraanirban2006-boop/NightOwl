@@ -1,5 +1,6 @@
 
-
+from src.quality.rules import analyze_python_file
+from src.quality.prioritizer import prioritize_issues
 import os
 import subprocess
 from pathlib import Path
@@ -30,6 +31,7 @@ EXCLUDED_DIRS = {
 
 MAX_FILES = 2000
 MAX_FILE_SIZE = 1_000_000  # 1 MB
+from src.quality.rules import analyze_python_file
 
 
 def scan_repository(repository_path: str) -> dict:
@@ -103,6 +105,19 @@ def scan_repository(repository_path: str) -> dict:
 
         if truncated:
             break
+    quality_issues = []
+
+    for file_info in files:
+        if (
+            file_info["language"] == "Python"
+            and not file_info["path"].startswith("tests/")
+        ):
+            absolute_path = repo_root / file_info["path"]
+            detected_issues = analyze_python_file(str(absolute_path))
+
+            for issue in detected_issues:
+                issue["file"] = file_info["path"]
+                quality_issues.append(issue)
 
     return {
         "repository": repo_root.name,
@@ -110,6 +125,7 @@ def scan_repository(repository_path: str) -> dict:
         "total_files": len(files),
         "language_counts": language_counts,
         "files": files,
+        "quality_issues": prioritize_issues(quality_issues),
         "truncated": truncated,
         "read_only": True,
     }

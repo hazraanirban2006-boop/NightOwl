@@ -1,11 +1,21 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from src.quality.scanner import scan_repository
 
 app = FastAPI(
     title="NightOwl",
     description="Autonomous Code Quality Engineer",
     version="0.1.0",
 )
+
+
+class ScanRequest(BaseModel):
+    repository_path: str = Field(
+        min_length=1,
+        description="Absolute path to a local Git repository",
+    )
 
 
 @app.get("/")
@@ -23,3 +33,21 @@ def health_check():
         "status": "healthy",
         "service": "nightowl-api",
     }
+
+
+@app.post("/scan")
+def scan_repository_endpoint(request: ScanRequest):
+    try:
+        return scan_repository(request.repository_path)
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except TimeoutError as error:
+        raise HTTPException(
+            status_code=504,
+            detail="Repository validation timed out.",
+        ) from error

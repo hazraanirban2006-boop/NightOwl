@@ -1,7 +1,5 @@
 
 import json
-import re
-
 
 REVIEW_FIELDS = {
     "summary": str,
@@ -46,27 +44,47 @@ def validate_review(review: object) -> dict:
     }
 
 
+
+def extract_fenced_json(output: str) -> str | None:
+    """Extract JSON from a fenced code block without regex."""
+
+    start = output.find("```")
+
+    while start != -1:
+        content_start = start + 3
+        end = output.find("```", content_start)
+
+        if end == -1:
+            break
+
+        block = output[content_start:end].strip()
+
+        if block[:4].lower() == "json" and (
+            len(block) == 4 or block[4].isspace()
+        ):
+            block = block[4:].strip()
+
+        if block.startswith("{"):
+            return block
+
+        start = output.find("```", end + 3)
+
+    return None
+
+
 def parse_review_output(output: str) -> dict:
     """Extract and validate fenced or raw JSON from Omega output."""
 
-    fenced_match = re.search(
-        r"```(?:json)?\s*(.*?)\s*```",
-        output,
-        re.IGNORECASE | re.DOTALL,
-    )
+    candidates = [output]
+    fenced_json = extract_fenced_json(output)
 
-    candidates = []
+    if fenced_json:
+        candidates.insert(0, fenced_json)
 
-    if fenced_match:
-        candidates.append(fenced_match.group(1))
-
-    candidates.append(output)
-
+    decoder = json.JSONDecoder()
     last_validation_error = None
 
     for candidate in candidates:
-        decoder = json.JSONDecoder()
-
         for index, character in enumerate(candidate):
             if character != "{":
                 continue

@@ -1,5 +1,6 @@
 
 import json
+from datetime import datetime
 
 import pytest
 
@@ -24,8 +25,23 @@ def successful_workflow():
         "omega_review": {
             "status": "completed",
             "structured": True,
+            "session_id": "test-session-123",
+            "exit_code": 0,
+            "duration_ms": 1250,
+            "started_at": "2026-12-19T10:00:00+00:00",
+            "finished_at": "2026-12-19T10:00:01+00:00",
+            "parse_error": None,
         },
     }
+
+
+def read_events(monitor):
+    return [
+        json.loads(line)
+        for line in monitor.log_path.read_text(
+            encoding="utf-8",
+        ).splitlines()
+    ]
 
 
 def test_repository_hash_changes_when_file_content_changes(tmp_path):
@@ -89,6 +105,111 @@ def test_first_cycle_runs_workflow_and_saves_state(
     assert monitor.state_path.exists()
 
 
+def test_completed_cycle_records_audit_metadata(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    monkeypatch.setattr(
+        engine,
+        "run_quality_workflow",
+        lambda *args, **kwargs: successful_workflow(),
+    )
+
+    monitor = engine.ContinuousMonitor(str(repository))
+    monitor.run_cycle()
+
+    events = read_events(monitor)
+    completed = next(
+        event for event in events
+        if event["status"] == "completed"
+    )
+
+    assert completed["cycle_id"]
+    assert completed["repository_hash"]
+    assert completed["omega_session_id"] == "test-session-123"
+    assert completed["omega_exit_code"] == 0
+    assert completed["omega_duration_ms"] == 1250
+    assert completed["omega_status"] == "completed"
+    assert completed["omega_structured"] is True
+    assert completed["omega_parse_error"] is None
+    assert completed["review_reason"] == "repository_changed"
+
+    assert completed["omega_started_at"] == (
+        "2026-12-19T10:00:00+00:00"
+    )
+    assert completed["omega_finished_at"] == (
+        "2026-12-19T10:00:01+00:00"
+    )
+
+
+def test_cycle_timestamps_are_timezone_aware(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    monkeypatch.setattr(
+        engine,
+        "run_quality_workflow",
+        lambda *args, **kwargs: successful_workflow(),
+    )
+
+    monitor = engine.ContinuousMonitor(str(repository))
+    monitor.run_cycle()
+
+    completed = next(
+        event for event in read_events(monitor)
+        if event["status"] == "completed"
+    )
+
+    started_at = datetime.fromisoformat(
+        completed["cycle_started_at"]
+    )
+    finished_at = datetime.fromisoformat(
+        completed["cycle_finished_at"]
+    )
+
+    assert started_at.tzinfo is not None
+    assert finished_at.tzinfo is not None
+    assert finished_at >= started_at
+
+
+def test_each_cycle_has_a_unique_id(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    monkeypatch.setattr(
+        engine,
+        "run_quality_workflow",
+        lambda *args, **kwargs: successful_workflow(),
+    )
+
+    monitor = engine.ContinuousMonitor(
+        str(repository),
+        interval_seconds=1,
+        review_interval_seconds=1800,
+    )
+
+    monitor.run_cycle()
+    monitor.run_cycle()
+
+    events = read_events(monitor)
+
+    cycle_ids = [
+        event["cycle_id"]
+        for event in events
+        if event["status"] in ("completed", "heartbeat")
+    ]
+
+    assert len(cycle_ids) == 2
+    assert all(cycle_ids)
+    assert len(set(cycle_ids)) == 2
+
+
 def test_unchanged_repository_records_heartbeat(tmp_path, monkeypatch):
     repository = create_repository(tmp_path)
     calls = []
@@ -112,12 +233,13 @@ def test_unchanged_repository_records_heartbeat(tmp_path, monkeypatch):
     assert second_result["status"] == "heartbeat"
     assert len(calls) == 1
 
-    events = [
-        json.loads(line)
-        for line in monitor.log_path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = read_events(monitor)
 
     assert events[-1]["status"] == "heartbeat"
+    assert events[-1]["cycle_id"]
+    assert events[-1]["repository_hash"]
+
+
 def test_failed_workflow_does_not_update_successful_state(
     tmp_path,
     monkeypatch,
@@ -144,6 +266,53 @@ def test_failed_workflow_does_not_update_successful_state(
     assert monitor.state["last_successful_hash"] is None
     assert monitor.state["completed_cycles"] == 0
     assert not monitor.state_path.exists()
+
+
+def test_failed_cycle_records_started_and_failed_events(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    def failed_workflow(*args, **kwargs):
+        return {
+            "workflow": {"status": "completed"},
+            "scan_summary": {"total_issues": 0},
+            "omega_review": {
+                "status": "failed",
+                "structured": False,
+                "session_id": "failed-session",
+                "exit_code": 1,
+                "duration_ms": 5000,
+                "started_at": "2026-12-19T10:00:00+00:00",
+                "finished_at": "2026-12-19T10:00:05+00:00",
+                "parse_error": "Review was not structured",
+            },
+        }
+
+    monkeypatch.setattr(engine, "run_quality_workflow", failed_workflow)
+
+    monitor = engine.ContinuousMonitor(str(repository))
+
+    with pytest.raises(RuntimeError):
+        monitor.run_cycle()
+
+    events = read_events(monitor)
+
+    assert [event["status"] for event in events] == [
+        "started",
+        "failed",
+    ]
+
+    started, failed = events
+
+    assert started["cycle_id"]
+    assert failed["cycle_id"] == started["cycle_id"]
+    assert failed["omega_session_id"] == "failed-session"
+    assert failed["omega_exit_code"] == 1
+    assert failed["omega_duration_ms"] == 5000
+    assert failed["omega_status"] == "failed"
+    assert failed["omega_structured"] is False
 
 
 def test_monitor_restores_persisted_state(tmp_path, monkeypatch):
@@ -185,13 +354,14 @@ def test_configuration_file_changes_trigger_new_hash(tmp_path):
 
     assert original_hash != updated_hash
 
-def test_request_stop_sets_stop_event(tmp_path):
-    from src.monitoring.engine import ContinuousMonitor
 
-    monitor = ContinuousMonitor(str(tmp_path))
+def test_request_stop_sets_stop_event(tmp_path):
+    monitor = engine.ContinuousMonitor(str(tmp_path))
     monitor.request_stop()
 
     assert monitor.stop_event.is_set()
+
+
 def test_monitor_rejects_invalid_state_schema(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -220,6 +390,8 @@ def test_monitor_rejects_negative_cycle_count(tmp_path):
 
     with pytest.raises(RuntimeError, match="invalid cycle count"):
         engine.ContinuousMonitor(str(tmp_path))
+
+
 def test_scheduled_review_runs_when_repository_is_unchanged(
     tmp_path,
     monkeypatch,
@@ -251,6 +423,8 @@ def test_scheduled_review_runs_when_repository_is_unchanged(
     assert second_result["review_reason"] == "scheduled"
     assert len(calls) == 2
     assert monitor.state["completed_cycles"] == 2
+
+
 def test_monitor_migrates_older_state_schema(tmp_path):
     repository = create_repository(tmp_path)
     logs_dir = repository / "logs"
@@ -279,6 +453,8 @@ def test_monitor_migrates_older_state_schema(tmp_path):
         monitor.state["last_successful_review"]
         == old_state["last_successful_scan"]
     )
+
+
 def test_monitor_rejects_malformed_timestamp(tmp_path):
     repository = create_repository(tmp_path)
     logs_dir = repository / "logs"

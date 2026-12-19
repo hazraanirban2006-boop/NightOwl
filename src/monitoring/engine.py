@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,6 +74,12 @@ class ContinuousMonitor:
         if review_interval_seconds < 1:
             raise ValueError("Review interval must be at least one second.")
 
+        if interval_seconds < 1:
+            raise ValueError("Interval must be at least one second.")
+
+        if max_cycles is not None and max_cycles < 1:
+            raise ValueError("Maximum cycles must be positive.")
+
         self.review_interval_seconds = review_interval_seconds
         self.repository = Path(repository_path).resolve()
         self.interval_seconds = interval_seconds
@@ -80,12 +87,6 @@ class ContinuousMonitor:
         self.state_path = self.repository / "logs" / "monitor_state.json"
         self.log_path = self.repository / "logs" / "monitor_events.jsonl"
         self.stop_event = threading.Event()
-
-        if interval_seconds < 1:
-            raise ValueError("Interval must be at least one second.")
-
-        if max_cycles is not None and max_cycles < 1:
-            raise ValueError("Maximum cycles must be positive.")
 
         if not self.repository.is_dir():
             raise ValueError("Repository directory does not exist.")
@@ -199,9 +200,14 @@ class ContinuousMonitor:
 
         with self.log_path.open("a", encoding="utf-8") as log_file:
             log_file.write(json.dumps(entry) + "\n")
+            log_file.flush()
+            os.fsync(log_file.fileno())
 
     def run_cycle(self) -> dict:
         """Run a scan when the repository changes or a review is due."""
+
+        cycle_id = str(uuid.uuid4())
+        cycle_started_at = utc_now()
 
         current_hash = calculate_repository_hash(self.repository)
         changed = current_hash != self.state["last_successful_hash"]
@@ -219,44 +225,91 @@ class ContinuousMonitor:
         if not changed and not review_due:
             event = {
                 "status": "heartbeat",
+                "cycle_id": cycle_id,
+                "cycle_started_at": cycle_started_at,
+                "cycle_finished_at": utc_now(),
                 "repository_hash": current_hash,
                 "omega_review": "not_due",
             }
             self.record_event(event)
             return event
 
-        result = run_quality_workflow(
-            str(self.repository),
-            include_omega_review=True,
-        )
+        self.record_event({
+            "status": "started",
+            "cycle_id": cycle_id,
+            "cycle_started_at": cycle_started_at,
+            "repository_hash": current_hash,
+            "review_reason": "repository_changed" if changed else "scheduled",
+        })
 
-        omega_review = result.get("omega_review", {})
-
-        if (
-            result.get("workflow", {}).get("status") != "completed"
-            or omega_review.get("status") != "completed"
-            or not omega_review.get("structured")
-        ):
-            raise RuntimeError(
-                "Quality workflow or Omega review did not complete successfully."
+        try:
+            result = run_quality_workflow(
+                str(self.repository),
+                include_omega_review=True,
             )
 
-        now = utc_now()
-        self.state["last_successful_hash"] = current_hash
-        self.state["last_successful_scan"] = now
-        self.state["last_successful_review"] = now
-        self.state["completed_cycles"] += 1
-        self.save_state()
+            omega_review = result.get("omega_review", {})
 
-        event = {
-            "status": "completed",
-            "repository_hash": current_hash,
-            "issues": result["scan_summary"]["total_issues"],
-            "omega_status": omega_review["status"],
-            "review_reason": "repository_changed" if changed else "scheduled",
-        }
-        self.record_event(event)
-        return event
+            audit_data = {
+                "cycle_id": cycle_id,
+                "cycle_started_at": cycle_started_at,
+                "cycle_finished_at": utc_now(),
+                "repository_hash": current_hash,
+                "omega_session_id": omega_review.get("session_id"),
+                "omega_exit_code": omega_review.get("exit_code"),
+                "omega_duration_ms": omega_review.get("duration_ms"),
+                "omega_started_at": omega_review.get("started_at"),
+                "omega_finished_at": omega_review.get("finished_at"),
+                "omega_status": omega_review.get("status"),
+                "omega_structured": omega_review.get("structured", False),
+                "omega_parse_error": omega_review.get("parse_error"),
+                "review_reason": (
+                    "repository_changed" if changed else "scheduled"
+                ),
+            }
+
+            if (
+                result.get("workflow", {}).get("status") != "completed"
+                or omega_review.get("status") != "completed"
+                or not omega_review.get("structured")
+            ):
+                raise RuntimeError(
+                    "Quality workflow or Omega review did not complete successfully."
+                )
+
+            now = utc_now()
+            self.state["last_successful_hash"] = current_hash
+            self.state["last_successful_scan"] = now
+            self.state["last_successful_review"] = now
+            self.state["completed_cycles"] += 1
+
+            event = {
+                **audit_data,
+                "status": "completed",
+                "issues": result["scan_summary"]["total_issues"],
+            }
+
+            # Record the successful event before updating the checkpoint.
+            self.record_event(event)
+            self.save_state()
+
+            return event
+
+        except Exception as error:
+            failure_event = {
+                "status": "failed",
+                "cycle_id": cycle_id,
+                "cycle_started_at": cycle_started_at,
+                "cycle_finished_at": utc_now(),
+                "repository_hash": current_hash,
+                "error": str(error),
+            }
+
+            if "audit_data" in locals():
+                failure_event.update(audit_data)
+
+            self.record_event(failure_event)
+            raise
 
     def request_stop(self, signum=None, frame=None) -> None:
         """Request a graceful shutdown."""
@@ -273,12 +326,8 @@ class ContinuousMonitor:
                 result = self.run_cycle()
                 logging.info("Monitoring cycle: %s", result["status"])
 
-            except Exception as error:
+            except Exception:
                 logging.exception("Monitoring cycle failed.")
-                self.record_event({
-                    "status": "failed",
-                    "error": str(error),
-                })
 
             cycles += 1
 

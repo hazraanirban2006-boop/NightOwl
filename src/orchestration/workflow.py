@@ -1,8 +1,15 @@
 
+from datetime import datetime, timezone
+
 from src.agents.review_parser import parse_review_output
 from src.agents.omega_agent import run_omega_review
 from src.quality.scanner import scan_repository
 from src.reporting.report import generate_quality_report
+
+
+def utc_now() -> str:
+    """Return a timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def build_review_task() -> str:
@@ -24,19 +31,25 @@ def build_review_task() -> str:
 
 
 def run_structured_omega_review(workspace: str) -> dict:
-    """Execute Omega and parse its structured review."""
+    """Execute Omega and return its structured review and audit data."""
+
+    started_at = utc_now()
 
     omega_result = run_omega_review(
         task=build_review_task(),
         workspace=workspace,
     )
 
+    finished_at = utc_now()
     parsed_review = parse_review_output(omega_result["output"])
 
     return {
         "status": omega_result["status"],
         "exit_code": omega_result["exit_code"],
-        "session_id": omega_result["session_id"],
+        "session_id": omega_result.get("session_id"),
+        "duration_ms": omega_result.get("duration_ms"),
+        "started_at": started_at,
+        "finished_at": finished_at,
         "structured": parsed_review["structured"],
         "review": parsed_review["review"],
         "parse_error": parsed_review["error"],

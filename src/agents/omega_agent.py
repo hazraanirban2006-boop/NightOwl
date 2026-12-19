@@ -1,6 +1,7 @@
 
 import re
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -18,16 +19,28 @@ def build_omega_command(
     """Build the bounded Omega CLI command."""
 
     command = [
-        "cmd.exe", "/d", "/c", OMEGA_CLI,
-        "agents", "run", task,
-        "--model", DEFAULT_MODEL,
-        "--workspace", str(workspace),
+        "cmd.exe",
+        "/d",
+        "/c",
+        OMEGA_CLI,
+        "agents",
+        "run",
+        task,
+        "--model",
+        DEFAULT_MODEL,
+        "--workspace",
+        str(workspace),
         "--no-browser",
-        "--approval", "deny",
-        "--max-turns", "4",
-        "--max-model-calls", "4",
-        "--max-tool-calls", "4",
-        "--timeout-ms", str(timeout_seconds * 1000),
+        "--approval",
+        "deny",
+        "--max-turns",
+        "4",
+        "--max-model-calls",
+        "4",
+        "--max-tool-calls",
+        "4",
+        "--timeout-ms",
+        str(timeout_seconds * 1000),
     ]
 
     if session_id:
@@ -43,24 +56,42 @@ def decode_process_output(value: str | bytes | None) -> str:
         return value.decode(errors="replace")
 
     return value or ""
-def format_omega_result(result: subprocess.CompletedProcess) -> dict:
+
+
+def extract_session_id(output: str) -> str | None:
+    """Extract a persisted Omega session ID from CLI output."""
+
+    patterns = [
+        r"session ([0-9a-fA-F-]{36}) persisted",
+        r"session_id[\"']?\s*[:=]\s*[\"']([0-9a-fA-F-]{36})",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, output, re.IGNORECASE)
+        if match:
+            return match.group(1)
+
+    return None
+
+
+def format_omega_result(
+    result: subprocess.CompletedProcess,
+    duration_ms: int = 0,
+) -> dict:
     """Normalize a completed Omega process result."""
 
     output = "\n".join(
         part for part in (result.stdout, result.stderr) if part
     )
 
-    session_match = re.search(
-        r"session ([0-9a-fA-F-]{36}) persisted",
-        output,
-    )
-
     return {
         "status": "completed" if result.returncode == 0 else "failed",
         "exit_code": result.returncode,
         "output": output[-12000:],
-        "session_id": session_match.group(1) if session_match else None,
+        "session_id": extract_session_id(output),
+        "duration_ms": duration_ms,
     }
+
 
 def execute_omega_command(
     command: list[str],
@@ -68,6 +99,8 @@ def execute_omega_command(
     timeout_seconds: int,
 ) -> dict:
     """Execute Omega and normalize its result."""
+
+    started = time.monotonic()
 
     try:
         result = subprocess.run(
@@ -85,11 +118,15 @@ def execute_omega_command(
             + "\n"
             + decode_process_output(error.stderr)
         )
+
         return {
             "status": "timed_out",
             "exit_code": None,
             "output": output[-12000:],
-            "session_id": None,
+            "session_id": extract_session_id(output),
+            "duration_ms": round(
+                (time.monotonic() - started) * 1000
+            ),
         }
 
     except FileNotFoundError:
@@ -98,9 +135,15 @@ def execute_omega_command(
             "exit_code": None,
             "output": "Omega CLI was not found.",
             "session_id": None,
+            "duration_ms": round(
+                (time.monotonic() - started) * 1000
+            ),
         }
 
-    return format_omega_result(result)
+    duration_ms = round((time.monotonic() - started) * 1000)
+
+    return format_omega_result(result, duration_ms)
+
 
 def run_omega_review(
     task: str,
@@ -119,9 +162,14 @@ def run_omega_review(
         raise ValueError("Omega workspace is not a valid directory.")
 
     command = build_omega_command(
-        task, workspace_path, session_id, timeout_seconds
+        task,
+        workspace_path,
+        session_id,
+        timeout_seconds,
     )
 
     return execute_omega_command(
-        command, workspace_path, timeout_seconds
+        command,
+        workspace_path,
+        timeout_seconds,
     )

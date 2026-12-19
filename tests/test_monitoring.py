@@ -1,6 +1,8 @@
 
 import json
 from datetime import datetime
+import threading
+
 
 import pytest
 
@@ -498,3 +500,146 @@ def test_monitor_rejects_timestamp_without_timezone(tmp_path):
         match="must include a timezone",
     ):
         engine.ContinuousMonitor(str(repository))
+
+def test_process_lock_rejects_second_monitor(tmp_path):
+    from src.monitoring.engine import repository_process_lock
+
+    repository = tmp_path.resolve()
+    (repository / "logs").mkdir(exist_ok=True)
+
+    with repository_process_lock(repository):
+        with pytest.raises(RuntimeError, match="already active"):
+            with repository_process_lock(repository):
+                pass
+
+
+def test_process_lock_releases_after_exception(tmp_path):
+    from src.monitoring.engine import repository_process_lock
+
+    repository = tmp_path.resolve()
+    (repository / "logs").mkdir(exist_ok=True)
+
+    with pytest.raises(ValueError):
+        with repository_process_lock(repository):
+            raise ValueError("simulated failure")
+
+    with repository_process_lock(repository):
+        assert (repository / "logs" / "monitor.lock").exists()
+
+
+def test_process_lock_rejects_second_thread(tmp_path):
+    from src.monitoring.engine import repository_process_lock
+
+    repository = tmp_path.resolve()
+    (repository / "logs").mkdir(exist_ok=True)
+
+    acquired = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    def first_monitor():
+        try:
+            with repository_process_lock(repository):
+                acquired.set()
+                release.wait(timeout=5)
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=first_monitor)
+    worker.start()
+
+    try:
+        assert acquired.wait(timeout=2)
+
+        with pytest.raises(RuntimeError, match="already active"):
+            with repository_process_lock(repository):
+                pass
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+
+
+def test_checkpoint_failure_is_recovered_from_completed_event(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    monkeypatch.setattr(
+        engine,
+        "run_quality_workflow",
+        lambda *args, **kwargs: successful_workflow(),
+    )
+
+    monitor = engine.ContinuousMonitor(str(repository))
+
+    def fail_checkpoint_save():
+        raise OSError("simulated checkpoint write failure")
+
+    monkeypatch.setattr(monitor, "save_state", fail_checkpoint_save)
+
+    with pytest.raises(OSError, match="checkpoint write failure"):
+        monitor.run_cycle()
+
+    events = read_events(monitor)
+
+    assert [event["status"] for event in events] == [
+        "started",
+        "completed",
+    ]
+
+    assert monitor.state["completed_cycles"] == 1
+    assert not monitor.state_path.exists()
+
+    # Restore normal methods before simulating a fresh process.
+    monkeypatch.undo()
+
+    restarted_monitor = engine.ContinuousMonitor(str(repository))
+
+    recovered_count = restarted_monitor.recover_state_from_events()
+
+    assert recovered_count == 1
+    assert restarted_monitor.state["completed_cycles"] == 1
+    assert restarted_monitor.state_path.exists()
+    assert restarted_monitor.state["last_successful_hash"] is not None
+
+
+def test_recovery_does_not_count_duplicate_cycle_ids(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+
+    monkeypatch.setattr(
+        engine,
+        "run_quality_workflow",
+        lambda *args, **kwargs: successful_workflow(),
+    )
+
+    monitor = engine.ContinuousMonitor(str(repository))
+    monitor.run_cycle()
+
+    events = read_events(monitor)
+    completed_event = next(
+        event for event in events
+        if event["status"] == "completed"
+    )
+
+    # Simulate a duplicated log record with the same cycle ID.
+    with monitor.log_path.open("a", encoding="utf-8") as log_file:
+        log_file.write(json.dumps(completed_event) + "\n")
+
+    # Simulate a missing checkpoint.
+    monitor.state_path.unlink()
+
+    restarted_monitor = engine.ContinuousMonitor(str(repository))
+
+    first_recovery = restarted_monitor.recover_state_from_events()
+    second_recovery = restarted_monitor.recover_state_from_events()
+
+    assert first_recovery == 1
+    assert second_recovery == 0
+    assert restarted_monitor.state["completed_cycles"] == 1

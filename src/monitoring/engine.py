@@ -6,6 +6,7 @@ import os
 import threading
 import uuid
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,10 +32,109 @@ SUPPORTED_SUFFIXES = {
     ".cs", ".sh", ".ps1", ".bat",
 }
 
+_ACTIVE_REPOSITORIES = set()
+_ACTIVE_REPOSITORIES_LOCK = threading.Lock()
+
 
 def utc_now() -> str:
     """Return the current UTC timestamp."""
     return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def repository_process_lock(repository: Path):
+    """Hold an operating-system lock for one repository."""
+
+    repository = repository.resolve()
+    lock_path = repository / "logs" / "monitor.lock"
+    repository_key = os.path.normcase(str(repository))
+
+    with _ACTIVE_REPOSITORIES_LOCK:
+        if repository_key in _ACTIVE_REPOSITORIES:
+            raise RuntimeError(
+                "Monitoring is already active for this repository "
+                "in this Python process."
+            )
+
+        _ACTIVE_REPOSITORIES.add(repository_key)
+
+    lock_file = None
+    os_lock_acquired = False
+
+    try:
+        lock_file = lock_path.open("a+b")
+
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0, os.SEEK_END)
+
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+
+            lock_file.seek(0)
+
+            try:
+                msvcrt.locking(
+                    lock_file.fileno(),
+                    msvcrt.LK_NBLCK,
+                    1,
+                )
+            except OSError as error:
+                raise RuntimeError(
+                    "Monitoring is already active for this repository "
+                    "in another process."
+                ) from error
+
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(
+                    lock_file.fileno(),
+                    fcntl.LOCK_EX | fcntl.LOCK_NB,
+                )
+            except OSError as error:
+                raise RuntimeError(
+                    "Monitoring is already active for this repository "
+                    "in another process."
+                ) from error
+
+        os_lock_acquired = True
+        yield
+
+    finally:
+        if lock_file is not None:
+            if os_lock_acquired:
+                try:
+                    lock_file.seek(0)
+
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(
+                            lock_file.fileno(),
+                            msvcrt.LK_UNLCK,
+                            1,
+                        )
+                    else:
+                        import fcntl
+
+                        fcntl.flock(
+                            lock_file.fileno(),
+                            fcntl.LOCK_UN,
+                        )
+
+                except OSError:
+                    logging.exception(
+                        "Could not explicitly release repository lock."
+                    )
+
+            lock_file.close()
+
+        with _ACTIVE_REPOSITORIES_LOCK:
+            _ACTIVE_REPOSITORIES.discard(repository_key)
 
 
 def calculate_repository_hash(repository: Path) -> str:
@@ -183,12 +283,133 @@ class ContinuousMonitor:
 
         temporary_path = self.state_path.with_suffix(".tmp")
 
-        temporary_path.write_text(
-            json.dumps(self.state, indent=2),
-            encoding="utf-8",
-        )
+        with temporary_path.open("w", encoding="utf-8") as state_file:
+            json.dump(self.state, state_file, indent=2)
+            state_file.flush()
+            os.fsync(state_file.fileno())
 
         os.replace(temporary_path, self.state_path)
+
+    def recover_state_from_events(self) -> int:
+        """
+        Recover successful cycles missing from the state checkpoint.
+
+        The append-only event log is authoritative for completed cycles.
+        A cycle is replayed only when its ID is valid and its completion
+        timestamp is newer than the persisted checkpoint.
+        """
+
+        if not self.log_path.exists():
+            return 0
+
+        try:
+            lines = self.log_path.read_text(
+                encoding="utf-8"
+            ).splitlines()
+        except OSError as error:
+            raise RuntimeError(
+                "Monitoring event log cannot be read for recovery."
+            ) from error
+
+        checkpoint_timestamp = self.state["last_successful_scan"]
+        if checkpoint_timestamp is None:
+            checkpoint_time = None
+        else:
+            checkpoint_time = datetime.fromisoformat(
+                checkpoint_timestamp
+            )
+
+        recovered_by_id = {}
+
+        for line_number, line in enumerate(lines, start=1):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                logging.warning(
+                    "Skipping malformed event-log line %s during recovery.",
+                    line_number,
+                )
+                continue
+
+            if not isinstance(event, dict):
+                continue
+
+            if (
+                event.get("status") != "completed"
+                or event.get("omega_status") != "completed"
+                or event.get("omega_structured") is not True
+            ):
+                continue
+
+            cycle_id = event.get("cycle_id")
+            repository_hash = event.get("repository_hash")
+            finished_at = event.get("cycle_finished_at")
+
+            if not isinstance(cycle_id, str) or not cycle_id:
+                continue
+
+            if (
+                not isinstance(repository_hash, str)
+                or len(repository_hash) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in repository_hash
+                )
+            ):
+                continue
+
+            if not isinstance(finished_at, str):
+                continue
+
+            try:
+                finished_time = datetime.fromisoformat(finished_at)
+            except ValueError:
+                continue
+
+            if finished_time.tzinfo is None:
+                continue
+
+            if (
+                checkpoint_time is not None
+                and finished_time <= checkpoint_time
+            ):
+                continue
+
+            recovered_by_id[cycle_id] = {
+                "repository_hash": repository_hash,
+                "finished_at": finished_at,
+                "finished_time": finished_time,
+            }
+
+        if not recovered_by_id:
+            return 0
+
+        recovered_events = sorted(
+            recovered_by_id.values(),
+            key=lambda event: event["finished_time"],
+        )
+
+        latest_event = recovered_events[-1]
+
+        self.state["last_successful_hash"] = (
+            latest_event["repository_hash"]
+        )
+        self.state["last_successful_scan"] = (
+            latest_event["finished_at"]
+        )
+        self.state["last_successful_review"] = (
+            latest_event["finished_at"]
+        )
+        self.state["completed_cycles"] += len(recovered_events)
+
+        self.save_state()
+
+        logging.warning(
+            "Recovered %s completed monitoring cycle(s) from the event log.",
+            len(recovered_events),
+        )
+
+        return len(recovered_events)
 
     def record_event(self, event: dict) -> None:
         """Append a timestamped JSON event."""
@@ -242,6 +463,8 @@ class ContinuousMonitor:
             "review_reason": "repository_changed" if changed else "scheduled",
         })
 
+        completion_recorded = False
+
         try:
             result = run_quality_workflow(
                 str(self.repository),
@@ -278,37 +501,50 @@ class ContinuousMonitor:
                 )
 
             now = utc_now()
-            self.state["last_successful_hash"] = current_hash
-            self.state["last_successful_scan"] = now
-            self.state["last_successful_review"] = now
-            self.state["completed_cycles"] += 1
+
+            next_state = {
+                **self.state,
+                "last_successful_hash": current_hash,
+                "last_successful_scan": now,
+                "last_successful_review": now,
+                "completed_cycles": self.state["completed_cycles"] + 1,
+            }
 
             event = {
                 **audit_data,
+                "cycle_finished_at": now,
                 "status": "completed",
                 "issues": result["scan_summary"]["total_issues"],
             }
 
-            # Record the successful event before updating the checkpoint.
+            # The durable completion event is written before the checkpoint.
             self.record_event(event)
+            completion_recorded = True
+
+            # If checkpoint persistence fails, the event log can repair it.
+            self.state = next_state
             self.save_state()
 
             return event
 
         except Exception as error:
-            failure_event = {
-                "status": "failed",
-                "cycle_id": cycle_id,
-                "cycle_started_at": cycle_started_at,
-                "cycle_finished_at": utc_now(),
-                "repository_hash": current_hash,
-                "error": str(error),
-            }
+            # Once a completion event is durable, never contradict it with
+            # a failed event. Recovery will repair a missing checkpoint.
+            if not completion_recorded:
+                failure_event = {
+                    "status": "failed",
+                    "cycle_id": cycle_id,
+                    "cycle_started_at": cycle_started_at,
+                    "cycle_finished_at": utc_now(),
+                    "repository_hash": current_hash,
+                    "error": str(error),
+                }
 
-            if "audit_data" in locals():
-                failure_event.update(audit_data)
+                if "audit_data" in locals():
+                    failure_event.update(audit_data)
 
-            self.record_event(failure_event)
+                self.record_event(failure_event)
+
             raise
 
     def request_stop(self, signum=None, frame=None) -> None:
@@ -316,24 +552,45 @@ class ContinuousMonitor:
         self.stop_event.set()
 
     def run(self) -> None:
-        """Run monitoring cycles until stopped or the limit is reached."""
+        """Run monitoring cycles while holding the repository process lock."""
 
         cycles = 0
         logging.info("NightOwl continuous monitoring started.")
 
-        while not self.stop_event.is_set():
+        with repository_process_lock(self.repository):
+            logging.info(
+                "Repository process lock acquired: %s",
+                self.repository,
+            )
+
             try:
-                result = self.run_cycle()
-                logging.info("Monitoring cycle: %s", result["status"])
+                recovered = self.recover_state_from_events()
+                if recovered:
+                    logging.info(
+                        "Recovered %s completed cycle(s) before monitoring.",
+                        recovered,
+                    )
 
-            except Exception:
-                logging.exception("Monitoring cycle failed.")
+                while not self.stop_event.is_set():
+                    try:
+                        result = self.run_cycle()
+                        logging.info(
+                            "Monitoring cycle: %s",
+                            result["status"],
+                        )
 
-            cycles += 1
+                    except Exception:
+                        logging.exception("Monitoring cycle failed.")
 
-            if self.max_cycles is not None and cycles >= self.max_cycles:
-                break
+                    cycles += 1
 
-            self.stop_event.wait(self.interval_seconds)
+                    if (
+                        self.max_cycles is not None
+                        and cycles >= self.max_cycles
+                    ):
+                        break
 
-        logging.info("NightOwl monitoring stopped.")
+                    self.stop_event.wait(self.interval_seconds)
+
+            finally:
+                logging.info("NightOwl monitoring stopped.")

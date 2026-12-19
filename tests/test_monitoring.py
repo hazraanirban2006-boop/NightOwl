@@ -89,10 +89,7 @@ def test_first_cycle_runs_workflow_and_saves_state(
     assert monitor.state_path.exists()
 
 
-def test_unchanged_repository_skips_workflow(
-    tmp_path,
-    monkeypatch,
-):
+def test_unchanged_repository_records_heartbeat(tmp_path, monkeypatch):
     repository = create_repository(tmp_path)
     calls = []
 
@@ -102,16 +99,25 @@ def test_unchanged_repository_skips_workflow(
 
     monkeypatch.setattr(engine, "run_quality_workflow", fake_workflow)
 
-    monitor = engine.ContinuousMonitor(str(repository))
+    monitor = engine.ContinuousMonitor(
+        str(repository),
+        interval_seconds=1,
+        review_interval_seconds=1800,
+    )
 
     first_result = monitor.run_cycle()
     second_result = monitor.run_cycle()
 
     assert first_result["status"] == "completed"
-    assert second_result["status"] == "unchanged"
+    assert second_result["status"] == "heartbeat"
     assert len(calls) == 1
 
+    events = [
+        json.loads(line)
+        for line in monitor.log_path.read_text(encoding="utf-8").splitlines()
+    ]
 
+    assert events[-1]["status"] == "heartbeat"
 def test_failed_workflow_does_not_update_successful_state(
     tmp_path,
     monkeypatch,
@@ -186,3 +192,133 @@ def test_request_stop_sets_stop_event(tmp_path):
     monitor.request_stop()
 
     assert monitor.stop_event.is_set()
+def test_monitor_rejects_invalid_state_schema(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+
+    (logs / "monitor_state.json").write_text(
+        json.dumps({"completed_cycles": 3}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="invalid schema"):
+        engine.ContinuousMonitor(str(tmp_path))
+
+
+def test_monitor_rejects_negative_cycle_count(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+
+    (logs / "monitor_state.json").write_text(
+        json.dumps({
+            "last_successful_hash": None,
+            "last_successful_scan": None,
+            "completed_cycles": -1,
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="invalid cycle count"):
+        engine.ContinuousMonitor(str(tmp_path))
+def test_scheduled_review_runs_when_repository_is_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+    calls = []
+
+    def fake_workflow(*args, **kwargs):
+        calls.append(True)
+        return successful_workflow()
+
+    monkeypatch.setattr(engine, "run_quality_workflow", fake_workflow)
+
+    monitor = engine.ContinuousMonitor(
+        str(repository),
+        interval_seconds=1,
+        review_interval_seconds=60,
+    )
+
+    first_result = monitor.run_cycle()
+
+    # Simulate a review that is older than the configured interval.
+    monitor.state["last_successful_review"] = "2000-01-01T00:00:00+00:00"
+
+    second_result = monitor.run_cycle()
+
+    assert first_result["status"] == "completed"
+    assert second_result["status"] == "completed"
+    assert second_result["review_reason"] == "scheduled"
+    assert len(calls) == 2
+    assert monitor.state["completed_cycles"] == 2
+def test_monitor_migrates_older_state_schema(tmp_path):
+    repository = create_repository(tmp_path)
+    logs_dir = repository / "logs"
+    logs_dir.mkdir()
+
+    old_state = {
+        "last_successful_hash": "a" * 64,
+        "last_successful_scan": "2026-12-18T10:00:00+00:00",
+        "completed_cycles": 3,
+    }
+
+    state_path = logs_dir / "monitor_state.json"
+    state_path.write_text(
+        json.dumps(old_state),
+        encoding="utf-8",
+    )
+
+    monitor = engine.ContinuousMonitor(
+        str(repository),
+        interval_seconds=1,
+        review_interval_seconds=1800,
+    )
+
+    assert monitor.state["completed_cycles"] == 3
+    assert (
+        monitor.state["last_successful_review"]
+        == old_state["last_successful_scan"]
+    )
+def test_monitor_rejects_malformed_timestamp(tmp_path):
+    repository = create_repository(tmp_path)
+    logs_dir = repository / "logs"
+    logs_dir.mkdir()
+
+    invalid_state = {
+        "last_successful_hash": "a" * 64,
+        "last_successful_scan": "not-a-timestamp",
+        "last_successful_review": "2026-12-18T10:00:00+00:00",
+        "completed_cycles": 3,
+    }
+
+    (logs_dir / "monitor_state.json").write_text(
+        json.dumps(invalid_state),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="invalid timestamp"):
+        engine.ContinuousMonitor(str(repository))
+
+
+def test_monitor_rejects_timestamp_without_timezone(tmp_path):
+    repository = create_repository(tmp_path)
+    logs_dir = repository / "logs"
+    logs_dir.mkdir()
+
+    invalid_state = {
+        "last_successful_hash": "a" * 64,
+        "last_successful_scan": "2026-12-18T10:00:00",
+        "last_successful_review": "2026-12-18T10:00:00+00:00",
+        "completed_cycles": 3,
+    }
+
+    (logs_dir / "monitor_state.json").write_text(
+        json.dumps(invalid_state),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="must include a timezone",
+    ):
+        engine.ContinuousMonitor(str(repository))

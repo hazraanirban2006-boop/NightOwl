@@ -34,6 +34,12 @@ class MonitorStartRequest(BaseModel):
         le=86400,
         description="Seconds between monitoring cycles",
     )
+    review_interval_seconds: int = Field(
+        default=1800,
+        ge=1,
+        le=86400,
+        description="Seconds between scheduled Omega reviews",
+    )
 
 
 @app.get("/")
@@ -78,6 +84,7 @@ def start_monitoring(request: MonitorStartRequest):
         return monitoring_manager.start(
             repository_path=request.repository_path,
             interval_seconds=request.interval_seconds,
+            review_interval_seconds=request.review_interval_seconds,
         )
 
     except ValueError as error:

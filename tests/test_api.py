@@ -78,11 +78,16 @@ def test_monitor_status_endpoint():
 def test_monitor_start_endpoint(monkeypatch, tmp_path):
     client = TestClient(app)
 
-    def fake_start(repository_path, interval_seconds):
+    def fake_start(
+        repository_path,
+        interval_seconds=300,
+        review_interval_seconds=1800,
+    ):
         return {
             "status": "running",
             "repository": repository_path,
             "interval_seconds": interval_seconds,
+            "review_interval_seconds": review_interval_seconds,
         }
 
     monkeypatch.setattr(

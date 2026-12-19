@@ -16,14 +16,14 @@ class MonitoringManager:
         self.started_at = None
         self.finished_at = None
         self.repository_path = None
+        self.last_error = None
 
     def start(
         self,
         repository_path: str,
         interval_seconds: int = 300,
+        review_interval_seconds: int = 1800,
     ) -> dict:
-        """Start monitoring in a background thread."""
-
         with self.lock:
             if self.worker and self.worker.is_alive():
                 return {
@@ -34,15 +34,15 @@ class MonitoringManager:
             monitor = ContinuousMonitor(
                 repository_path=repository_path,
                 interval_seconds=interval_seconds,
+                review_interval_seconds=review_interval_seconds,
             )
 
             self.monitor = monitor
             self.repository_path = str(monitor.repository)
             self.status = "running"
-            self.started_at = datetime.now(
-                timezone.utc
-            ).isoformat()
+            self.started_at = datetime.now(timezone.utc).isoformat()
             self.finished_at = None
+            self.last_error = None
 
             self.worker = threading.Thread(
                 target=self._run_worker,
@@ -59,13 +59,22 @@ class MonitoringManager:
             }
 
     def _run_worker(self, monitor: ContinuousMonitor) -> None:
-        """Run the monitor and update its final status."""
+        """Run the monitor and record its final status."""
 
         try:
             monitor.run()
-        finally:
+
+        except Exception as error:
+            with self.lock:
+                self.status = "failed"
+                self.last_error = str(error)
+
+        else:
             with self.lock:
                 self.status = "stopped"
+
+        finally:
+            with self.lock:
                 self.finished_at = datetime.now(
                     timezone.utc
                 ).isoformat()
@@ -102,6 +111,7 @@ class MonitoringManager:
                     if self.worker
                     else False
                 ),
+                "last_error": self.last_error,
             }
 
 

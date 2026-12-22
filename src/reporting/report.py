@@ -40,4 +40,5 @@ def generate_quality_report(scan_result: dict) -> dict:
             "truncated": scan_result.get("truncated", False),
         },
         "issues": issues,
+        "deterministic_quality_issues": issues,
     }

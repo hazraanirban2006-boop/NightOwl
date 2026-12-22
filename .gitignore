@@ -17,6 +17,10 @@ logs/
 .pytest_cache/
 .coverage
 htmlcov/
+coverage.xml
+
+# Local analysis artifacts
+.scannerwork/
 
 # IDE and OS
 .vscode/

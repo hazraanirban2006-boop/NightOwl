@@ -101,6 +101,60 @@ def detect_work_markers(lines: list[str]) -> list[dict]:
     return issues
 
 
+def detect_sum_divided_by_length(tree: ast.AST, file_path: str) -> list[dict]:
+    """Flag the direct empty-collection average pattern deterministically.
+
+    This intentionally recognizes only ``sum(name) / len(name)`` in a
+    function. It reports a potential runtime defect because an empty input
+    makes the divisor zero; it does not attempt broad symbolic reasoning.
+    """
+    issues = []
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        guards = []
+        for statement in function.body:
+            if not isinstance(statement, ast.If):
+                continue
+            test = statement.test
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                if isinstance(test.operand, ast.Name):
+                    if any(isinstance(node, (ast.Return, ast.Raise))
+                           for node in statement.body):
+                        guards.append((test.operand.id, statement.end_lineno))
+
+        for node in ast.walk(function):
+            if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Div):
+                continue
+            numerator, denominator = node.left, node.right
+            if not (isinstance(numerator, ast.Call) and isinstance(numerator.func, ast.Name)
+                    and numerator.func.id == "sum" and len(numerator.args) == 1
+                    and isinstance(numerator.args[0], ast.Name)):
+                continue
+            if not (isinstance(denominator, ast.Call) and isinstance(denominator.func, ast.Name)
+                    and denominator.func.id == "len" and len(denominator.args) == 1
+                    and isinstance(denominator.args[0], ast.Name)):
+                continue
+            name = numerator.args[0].id
+            if denominator.args[0].id != name or any(
+                guard_name == name and guard_end < node.lineno
+                for guard_name, guard_end in guards
+            ):
+                continue
+            issues.append({
+                "rule_id": "NW004",
+                "type": "correctness",
+                "severity": "medium",
+                "message": (
+                    f"Potential ZeroDivisionError: empty '{name}' input makes "
+                    "the sum divided by its length divide by zero."
+                ),
+                "file": file_path,
+                "line": node.lineno,
+            })
+    return issues
+
+
 def analyze_python_file(file_path: str) -> list[dict]:
     """Analyze a Python file and return detected quality issues."""
 
@@ -118,8 +172,10 @@ def analyze_python_file(file_path: str) -> list[dict]:
 
     lines = source.splitlines()
 
+    tree = ast.parse(source, filename=str(path))
     issues = detect_long_functions(source, str(path))
     issues.extend(detect_long_file(lines))
     issues.extend(detect_work_markers(lines))
+    issues.extend(detect_sum_divided_by_length(tree, str(path)))
 
     return issues

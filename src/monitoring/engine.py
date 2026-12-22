@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import uuid
 
@@ -11,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.orchestration.workflow import run_quality_workflow
+from src.agents.evidence import validate_agent_evidence
+from src.quality.sonarqube import validate_sonarqube_evidence
 
 
 EXCLUDED_DIRS = {
@@ -34,11 +37,111 @@ SUPPORTED_SUFFIXES = {
 
 _ACTIVE_REPOSITORIES = set()
 _ACTIVE_REPOSITORIES_LOCK = threading.Lock()
+MAX_OMEGA_DIAGNOSTIC_BYTES = 12_000
+_SECRET_ASSIGNMENT = re.compile(
+    r'''(?i)(\b(?:authorization\s*[:=]\s*bearer\s+|'''
+    r'''(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|'''
+    r'''password|passwd|secret|credential|token)\s*[:=]\s*(?:bearer\s+)?)["']?)'''
+    r'''([^\s,;"'}]+)'''
+)
+
+
+def _prepare_omega_diagnostic(raw_output: object) -> tuple[str, bool, bool]:
+    """Redact and byte-bound Omega output before storing it in a failed event."""
+    if not isinstance(raw_output, str):
+        return "", False, False
+
+    output = raw_output
+    sensitive_markers = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY")
+    for name, value in os.environ.items():
+        if (
+            value
+            and len(value) >= 8
+            and any(marker in name.upper() for marker in sensitive_markers)
+        ):
+            output = output.replace(value, "[REDACTED]")
+    output = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", output)
+
+    encoded = output.encode("utf-8")
+    truncated = len(encoded) > MAX_OMEGA_DIAGNOSTIC_BYTES
+    if truncated:
+        output = encoded[-MAX_OMEGA_DIAGNOSTIC_BYTES:].decode(
+            "utf-8", errors="replace"
+        )
+    return output, truncated, True
 
 
 def utc_now() -> str:
     """Return the current UTC timestamp."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def validate_monitoring_evidence(
+    tirion_review: object, omega_review: object, sonarqube_review: object = None
+):
+    """Validate an inline Tirion handoff and the required structured Omega review."""
+    if not isinstance(tirion_review, dict):
+        return None, "Tirion monitoring evidence must be an object."
+    if not isinstance(omega_review, dict):
+        return None, "Omega monitoring evidence must be an object."
+    sonar_evidence, sonar_error = validate_sonarqube_evidence(sonarqube_review)
+    if sonar_error or sonar_evidence is None:
+        return None, sonar_error or "SonarQube Cloud evidence is invalid."
+
+    if tirion_review.get("status") != "completed":
+        return None, "Tirion status is not completed."
+    if type(tirion_review.get("exit_code")) is not int or tirion_review["exit_code"] != 0:
+        return None, "Tirion exit code is not zero."
+    if tirion_review.get("source_handoff_evidence") is not True:
+        return None, "Tirion source handoff was not validated."
+    if tirion_review.get("tool_evidence") is not False:
+        return None, "Inline source review must not claim workspace tool evidence."
+    if tirion_review.get("verified_read_files") != []:
+        return None, "Inline source review must not claim independent workspace reads."
+    if tirion_review.get("reviewed_files") != []:
+        return None, "Inline source review must not use model file claims as read evidence."
+    if tirion_review.get("structured") is not False:
+        return None, "Inline Tirion review must remain distinct from structured Omega review."
+    if tirion_review.get("missing_files") != []:
+        return None, "Tirion source handoff is missing requested files."
+
+    evidence = tirion_review.get("evidence")
+    requested_files = tirion_review.get("requested_files")
+    omega_review_object = omega_review.get("review")
+    combined, error = validate_agent_evidence(
+        {
+            "tirion_evidence": evidence,
+            "omega_evidence": {
+                "status": omega_review.get("status"),
+                "session_id": omega_review.get("session_id"),
+                "exit_code": omega_review.get("exit_code"),
+                "review": omega_review_object,
+            },
+        },
+        expected_tirion_files=requested_files,
+    )
+    if error or combined is None:
+        return None, error or "Agent evidence validation failed."
+
+    verified_tirion = combined["tirion_evidence"]
+    verified_omega = combined["omega_evidence"]
+    if tirion_review.get("session_id") != verified_tirion["session_id"]:
+        return None, "Tirion monitoring session ID does not match its evidence."
+    if tirion_review.get("review_output") != verified_tirion["review"]["text"]:
+        return None, "Tirion monitoring review text does not match validated evidence."
+    if tirion_review.get("source_manifest") != verified_tirion["source_manifest"]:
+        return None, "Tirion monitoring source manifest does not match validated evidence."
+    manifest_paths = [item["path"] for item in verified_tirion["source_manifest"]]
+    if tirion_review.get("verified_source_files") != manifest_paths:
+        return None, "Tirion verified source paths do not match the validated manifest."
+
+    if omega_review.get("status") != "completed":
+        return None, "Omega status is not completed."
+    if omega_review.get("structured") is not True:
+        return None, "Omega structured review is required."
+    if omega_review.get("session_id") != verified_omega["session_id"]:
+        return None, "Omega monitoring session ID does not match its evidence."
+    return {**combined, "sonarqube_evidence": sonar_evidence}, None
 
 
 @contextmanager
@@ -334,11 +437,51 @@ class ContinuousMonitor:
             if not isinstance(event, dict):
                 continue
 
-            if (
-                event.get("status") != "completed"
-                or event.get("omega_status") != "completed"
-                or event.get("omega_structured") is not True
-            ):
+            if event.get("status") != "completed":
+                continue
+            omega_evidence = event.get("omega_evidence")
+            if not isinstance(omega_evidence, dict):
+                omega_evidence = {}
+            omega_review = omega_evidence.get("review")
+            tirion_review = {
+                "status": event.get("tirion_status"),
+                "session_id": event.get("tirion_session_id"),
+                "exit_code": event.get("tirion_exit_code"),
+                "structured": event.get("tirion_structured"),
+                "tool_evidence": event.get("tirion_tool_evidence"),
+                "source_handoff_evidence": event.get(
+                    "tirion_source_handoff_evidence"
+                ),
+                "requested_files": event.get("tirion_requested_files"),
+                "verified_source_files": event.get(
+                    "tirion_verified_source_files"
+                ),
+                "verified_read_files": event.get("tirion_verified_read_files"),
+                "reviewed_files": event.get("tirion_reviewed_files"),
+                "missing_files": event.get("tirion_missing_files"),
+                "source_manifest": event.get("tirion_source_manifest"),
+                "review_output": event.get("tirion_review_output"),
+                "evidence": event.get("tirion_evidence"),
+            }
+            omega_review_result = {
+                "status": event.get("omega_status"),
+                "session_id": event.get("omega_session_id"),
+                "exit_code": event.get("omega_exit_code"),
+                "structured": event.get("omega_structured"),
+                "review": omega_review,
+            }
+            sonarqube_review = event.get("sonarqube_evidence")
+            validated_evidence, evidence_error = validate_monitoring_evidence(
+                tirion_review,
+                omega_review_result,
+                sonarqube_review,
+            )
+            if evidence_error or validated_evidence is None:
+                logging.warning(
+                    "Rejecting completed event line %s during recovery: %s",
+                    line_number,
+                    evidence_error,
+                )
                 continue
 
             cycle_id = event.get("cycle_id")
@@ -466,12 +609,57 @@ class ContinuousMonitor:
         completion_recorded = False
 
         try:
-            result = run_quality_workflow(
-                str(self.repository),
-                include_omega_review=True,
-            )
+            result = run_quality_workflow(str(self.repository))
 
             omega_review = result.get("omega_review", {})
+            tirion_review = result.get("tirion_review", {})
+            workflow_result = result.get("workflow")
+            if not isinstance(workflow_result, dict):
+                workflow_result = {}
+            workflow_status = workflow_result.get("status")
+            workflow_failed_stage = workflow_result.get("failed_stage")
+            workflow_failure_details = {
+                "sonarqube_preflight_error": (result.get("sonarqube_preflight") or {}).get("error")
+                if isinstance(result.get("sonarqube_preflight"), dict) else None,
+                "tirion_error": tirion_review.get("error"),
+                "tirion_evidence_error": tirion_review.get("evidence_error"),
+                "omega_error": omega_review.get("error"),
+                "omega_parse_error": omega_review.get("parse_error"),
+                "agent_evidence_error": (result.get("evidence_validation") or {}).get("error")
+                if isinstance(result.get("evidence_validation"), dict) else None,
+                "sonarqube_error": (result.get("evidence_validation") or {}).get("sonarqube_error")
+                if isinstance(result.get("evidence_validation"), dict) else None,
+            }
+            workflow_failure_details = {
+                key: value for key, value in workflow_failure_details.items()
+                if value not in (None, "")
+            }
+            if workflow_status == "completed":
+                validated_evidence, evidence_error = validate_monitoring_evidence(
+                    tirion_review,
+                    omega_review,
+                    result.get("sonarqube"),
+                )
+            else:
+                # Early workflow exits have not necessarily reached SonarQube.
+                # Preserve their actual stage diagnostics without validating a
+                # nonexistent later-stage evidence object.
+                validated_evidence = None
+                evidence_error = None
+
+            monitoring_cycle_failed = (
+                workflow_status != "completed"
+                or validated_evidence is None
+                or evidence_error is not None
+            )
+            if monitoring_cycle_failed:
+                omega_raw_output, omega_raw_output_truncated, omega_raw_output_present = (
+                    _prepare_omega_diagnostic(omega_review.get("raw_output"))
+                )
+            else:
+                omega_raw_output = ""
+                omega_raw_output_truncated = False
+                omega_raw_output_present = False
 
             audit_data = {
                 "cycle_id": cycle_id,
@@ -485,19 +673,78 @@ class ContinuousMonitor:
                 "omega_finished_at": omega_review.get("finished_at"),
                 "omega_status": omega_review.get("status"),
                 "omega_structured": omega_review.get("structured", False),
+                "omega_error": omega_review.get("error"),
                 "omega_parse_error": omega_review.get("parse_error"),
+                "omega_raw_output": omega_raw_output,
+                "omega_raw_output_truncated": omega_raw_output_truncated,
+                "omega_raw_output_present": omega_raw_output_present,
+                "tirion_session_id": tirion_review.get("session_id"),
+                "tirion_exit_code": tirion_review.get("exit_code"),
+                "tirion_duration_ms": tirion_review.get("duration_ms"),
+                "tirion_started_at": tirion_review.get("started_at"),
+                "tirion_finished_at": tirion_review.get("finished_at"),
+                "tirion_status": tirion_review.get("status"),
+                "tirion_structured": tirion_review.get("structured", False),
+                "tirion_tool_evidence": tirion_review.get(
+                    "tool_evidence", False
+                ),
+                "tirion_source_handoff_evidence": tirion_review.get(
+                    "source_handoff_evidence", False
+                ),
+                "tirion_requested_files": tirion_review.get(
+                    "requested_files", []
+                ),
+                "tirion_verified_source_files": tirion_review.get(
+                    "verified_source_files", []
+                ),
+                "tirion_verified_read_files": tirion_review.get(
+                    "verified_read_files", []
+                ),
+                "tirion_reviewed_files": tirion_review.get(
+                    "reviewed_files", []
+                ),
+                "tirion_missing_files": tirion_review.get(
+                    "missing_files", []
+                ),
+                "tirion_review_output": tirion_review.get(
+                    "review_output", ""
+                ),
+                "tirion_raw_output": tirion_review.get("raw_output", ""),
+                "tirion_error": tirion_review.get("error"),
+                "tirion_evidence": tirion_review.get("evidence"),
+                "tirion_source_manifest": tirion_review.get(
+                    "source_manifest", []
+                ),
+                "monitoring_evidence_error": evidence_error,
+                "workflow_status": workflow_status,
+                "workflow_failed_stage": workflow_failed_stage,
+                "workflow_failure_details": workflow_failure_details,
+                "omega_evidence": {
+                    "status": omega_review.get("status"),
+                    "session_id": omega_review.get("session_id"),
+                    "exit_code": omega_review.get("exit_code"),
+                    "review": omega_review.get("review"),
+                },
+                "sonarqube_evidence": result.get("sonarqube"),
                 "review_reason": (
                     "repository_changed" if changed else "scheduled"
                 ),
             }
 
-            if (
-                result.get("workflow", {}).get("status") != "completed"
-                or omega_review.get("status") != "completed"
-                or not omega_review.get("structured")
-            ):
+            if workflow_status != "completed":
+                stage = workflow_failed_stage or "unknown stage"
+                details = "; ".join(
+                    f"{key}: {value}" for key, value in workflow_failure_details.items()
+                )
                 raise RuntimeError(
-                    "Quality workflow or Omega review did not complete successfully."
+                    f"Quality workflow failed at {stage}."
+                    + (f" {details}" if details else "")
+                )
+            if validated_evidence is None or evidence_error is not None:
+                raise RuntimeError(
+                    "Quality workflow, agent evidence, or SonarQube quality gate "
+                    "did not complete successfully."
+                    + (f" {evidence_error}" if evidence_error else "")
                 )
 
             now = utc_now()
@@ -581,6 +828,8 @@ class ContinuousMonitor:
 
                     except Exception:
                         logging.exception("Monitoring cycle failed.")
+                        if self.max_cycles is not None:
+                            raise
 
                     cycles += 1
 

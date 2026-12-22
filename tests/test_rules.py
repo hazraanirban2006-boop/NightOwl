@@ -70,3 +70,32 @@ def test_handles_missing_file(tmp_path):
     issues = analyze_python_file(str(file_path))
 
     assert issues == []
+
+
+def test_detects_empty_input_division_in_average_pattern(tmp_path):
+    file_path = create_python_file(
+        tmp_path,
+        "def average(values):\n"
+        "    return sum(values) / len(values)\n",
+    )
+
+    issues = analyze_python_file(str(file_path))
+
+    issue = next(issue for issue in issues if issue["rule_id"] == "NW004")
+    assert issue["line"] == 2
+    assert "empty 'values'" in issue["message"]
+    assert "ZeroDivisionError" in issue["message"]
+
+
+def test_does_not_flag_average_with_early_empty_input_guard(tmp_path):
+    file_path = create_python_file(
+        tmp_path,
+        "def average(values):\n"
+        "    if not values:\n"
+        "        raise ValueError('values must not be empty')\n"
+        "    return sum(values) / len(values)\n",
+    )
+
+    issues = analyze_python_file(str(file_path))
+
+    assert not any(issue["rule_id"] == "NW004" for issue in issues)

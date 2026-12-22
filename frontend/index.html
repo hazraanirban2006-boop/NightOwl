@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NightOwl — Autonomous Code Quality Engineer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%236ea8fe'/%3E%3Cpath d='M16 2a14 14 0 0 0 0 28z' fill='%23131b31'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/styles.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◐</span>
+      <div>
+        <h1>NightOwl</h1>
+        <p>Autonomous Code Quality Engineer</p>
+      </div>
+    </div>
+    <div class="status-cluster">
+      <span id="health-pill" class="pill pending">API: checking…</span>
+      <span id="monitor-pill" class="pill pending">API worker: checking…</span>
+      <span id="cycle-pill" class="pill pending">Latest cycle: checking…</span>
+      <button id="refresh-button" class="btn secondary" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div id="error-banner" class="banner error hidden" role="alert"></div>
+    <div id="loading-bar" class="banner info hidden">Loading live NightOwl data…</div>
+
+    <section class="panel controls" aria-labelledby="monitor-heading">
+      <div class="panel-head">
+        <h2 id="monitor-heading">Monitoring</h2>
+        <span class="muted" id="last-updated">Not refreshed yet</span>
+      </div>
+      <div class="control-grid">
+        <label class="field wide">
+          <span>Repository path</span>
+          <input id="repository-input" type="text" placeholder="C:\path\to\repository" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Cycle interval (seconds)</span>
+          <input id="interval-input" type="number" min="1" value="300">
+        </label>
+        <label class="field">
+          <span>Review interval (seconds)</span>
+          <input id="review-interval-input" type="number" min="1" value="1800">
+        </label>
+        <div class="actions">
+          <button id="scan-button" class="btn primary" type="button">Scan now</button>
+          <button id="start-button" class="btn success" type="button">Start monitoring</button>
+          <button id="stop-button" class="btn danger" type="button">Stop monitoring</button>
+        </div>
+      </div>
+      <p id="monitor-meta" class="muted"></p>
+    </section>
+
+    <section class="summary-grid" aria-label="Scan summary">
+      <article class="card">
+        <span class="card-label">Files scanned</span>
+        <strong id="summary-files">—</strong>
+      </article>
+      <article class="card">
+        <span class="card-label">Total findings</span>
+        <strong id="summary-issues">—</strong>
+      </article>
+      <article class="card">
+        <span class="card-label">High severity</span>
+        <strong id="summary-high">—</strong>
+      </article>
+      <article class="card">
+        <span class="card-label">Medium severity</span>
+        <strong id="summary-medium">—</strong>
+      </article>
+      <article class="card">
+        <span class="card-label">Low severity</span>
+        <strong id="summary-low">—</strong>
+      </article>
+      <article class="card">
+        <span class="card-label">Critical priority</span>
+        <strong id="summary-critical">—</strong>
+      </article>
+    </section>
+
+    <section class="panel" aria-labelledby="stages-heading">
+      <div class="panel-head">
+        <h2 id="stages-heading">Latest workflow stages</h2>
+        <span id="cycle-label" class="muted">No cycle evidence</span>
+      </div>
+      <div id="stages-list" class="stage-grid"></div>
+      <div id="review-summary" class="review-summary"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="findings-heading">
+      <div class="panel-head">
+        <h2 id="findings-heading">Deterministic scan findings</h2>
+        <span id="findings-count" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Severity</th>
+              <th>Priority</th>
+              <th>Rule</th>
+              <th>File</th>
+              <th>Line</th>
+              <th>Message</th>
+            </tr>
+          </thead>
+          <tbody id="findings-body"></tbody>
+        </table>
+      </div>
+      <p id="findings-empty" class="empty hidden">No findings reported for this scan.</p>
+    </section>
+
+    <section class="panel" aria-labelledby="history-heading">
+      <div class="panel-head">
+        <h2 id="history-heading">Recent execution history</h2>
+        <span id="history-count" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Timestamp</th>
+              <th>Status</th>
+              <th>Cycle</th>
+              <th>Failed stage</th>
+              <th>Error / detail</th>
+            </tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+      <p id="history-empty" class="empty hidden">No monitor events have been recorded yet.</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Live data from the local NightOwl FastAPI backend. No simulated results.</span>
+  </footer>
+</body>
+</html>

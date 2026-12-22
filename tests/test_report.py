@@ -70,3 +70,4 @@ def test_handles_empty_report():
     assert report["scan_summary"]["total_issues"] == 0
     assert report["scan_summary"]["total_files"] == 0
     assert report["issues"] == []
+    assert report["deterministic_quality_issues"] == []

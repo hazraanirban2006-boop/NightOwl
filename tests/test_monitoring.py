@@ -1,17 +1,19 @@
 
 import json
 from datetime import datetime
+import hashlib
 import threading
 
 
 import pytest
 
 from src.monitoring import engine
+from src.agents.evidence import calculate_source_manifest_digest
 
 
 def create_repository(tmp_path):
     repository = tmp_path / "NightOwl"
-    repository.mkdir()
+    repository.mkdir(parents=True)
     (repository / "src").mkdir()
     (repository / "src" / "example.py").write_text(
         "print('hello')",
@@ -21,9 +23,59 @@ def create_repository(tmp_path):
 
 
 def successful_workflow():
+    source = "def example():\n    return 'inline'\n"
+    manifest = [{
+        "path": "src/example.py",
+        "sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        "content": source,
+    }]
+    tirion_evidence = {
+        "status": "completed",
+        "session_id": "tirion-session-456",
+        "exit_code": 0,
+        "started_at": "2026-12-19T09:59:58+00:00",
+        "finished_at": "2026-12-19T09:59:59+00:00",
+        "duration_ms": 900,
+        "requested_files": ["src/example.py"],
+        "source_manifest": manifest,
+        "handoff": {
+            "transport": "stdin",
+            "prompt_option": "--prompt -",
+            "manifest_sha256": calculate_source_manifest_digest(manifest),
+        },
+        "task_request": {
+            "lane": "task",
+            "request_count": 1,
+            "provider": "ollama",
+            "provider_profile": "ollama",
+            "model": "qwen2.5-coder:3b",
+            "response_accepted": True,
+            "settlement": "settled",
+            "input_tokens": 25,
+            "output_tokens": 5,
+        },
+        "review": {"status": "completed", "text": "Reviewed example."},
+    }
+    omega_review = {
+        "structured": True,
+        "summary": "Synthetic Omega review.",
+        "files_reviewed": ["src/example.py"],
+        "findings": [],
+        "recommendations": [],
+    }
+    sonarqube = {
+        "status": "completed", "project_key": "nightowl-synthetic",
+        "revision": "a" * 40, "exit_code": 0,
+        "quality_gate_status": "PASSED",
+        "started_at": "2026-12-19T10:00:00+00:00",
+        "finished_at": "2026-12-19T10:00:01+00:00", "duration_ms": 1000,
+        "work_directory": "synthetic-scanner-artifacts",
+        "output": "QUALITY GATE STATUS: PASSED",
+    }
     return {
         "workflow": {"status": "completed"},
         "scan_summary": {"total_issues": 0},
+        "sonarqube": sonarqube,
         "omega_review": {
             "status": "completed",
             "structured": True,
@@ -33,6 +85,28 @@ def successful_workflow():
             "started_at": "2026-12-19T10:00:00+00:00",
             "finished_at": "2026-12-19T10:00:01+00:00",
             "parse_error": None,
+            "review": omega_review,
+        },
+        "tirion_review": {
+            "status": "completed",
+            "structured": False,
+            "tool_evidence": False,
+            "source_handoff_evidence": True,
+            "session_id": "tirion-session-456",
+            "exit_code": 0,
+            "duration_ms": 900,
+            "started_at": "2026-12-19T09:59:58+00:00",
+            "finished_at": "2026-12-19T09:59:59+00:00",
+            "requested_files": ["src/example.py"],
+            "verified_source_files": ["src/example.py"],
+            "verified_read_files": [],
+            "source_manifest": manifest,
+            "evidence": tirion_evidence,
+            "reviewed_files": [],
+            "missing_files": [],
+            "review_output": "Reviewed example.",
+            "raw_output": "tirion raw result",
+            "error": None,
         },
     }
 
@@ -143,6 +217,26 @@ def test_completed_cycle_records_audit_metadata(
     )
     assert completed["omega_finished_at"] == (
         "2026-12-19T10:00:01+00:00"
+    )
+    assert completed["tirion_session_id"] == "tirion-session-456"
+    assert completed["tirion_exit_code"] == 0
+    assert completed["tirion_duration_ms"] == 900
+    assert completed["tirion_status"] == "completed"
+    assert completed["tirion_structured"] is False
+    assert completed["tirion_tool_evidence"] is False
+    assert completed["tirion_source_handoff_evidence"] is True
+    assert completed["tirion_requested_files"] == ["src/example.py"]
+    assert completed["tirion_verified_source_files"] == ["src/example.py"]
+    assert completed["tirion_verified_read_files"] == []
+    assert completed["tirion_reviewed_files"] == []
+    assert completed["tirion_review_output"] == "Reviewed example."
+    assert completed["tirion_raw_output"] == "tirion raw result"
+    assert completed["tirion_error"] is None
+    assert completed["tirion_started_at"] == (
+        "2026-12-19T09:59:58+00:00"
+    )
+    assert completed["tirion_finished_at"] == (
+        "2026-12-19T09:59:59+00:00"
     )
 
 
@@ -270,6 +364,74 @@ def test_failed_workflow_does_not_update_successful_state(
     assert not monitor.state_path.exists()
 
 
+def test_invalid_inline_tirion_evidence_fails_cycle_without_checkpoint(
+    tmp_path,
+    monkeypatch,
+):
+    invalid_cases = {
+        "missing_manifest": lambda result: result["tirion_review"]["evidence"].pop(
+            "source_manifest"
+        ),
+        "hash_mismatch": lambda result: result["tirion_review"]["evidence"][
+            "source_manifest"
+        ][0].update({"content": "altered source"}),
+        "missing_review": lambda result: result["tirion_review"]["evidence"].update(
+            {"review": {"status": "missing", "text": ""}}
+        ),
+        "timeout": lambda result: result["tirion_review"].update(
+            {"status": "timed_out", "exit_code": None}
+        ),
+        "nonzero_exit": lambda result: result["tirion_review"].update(
+            {"exit_code": 1}
+        ),
+    }
+
+    for name, corrupt in invalid_cases.items():
+        repository = create_repository(tmp_path / name)
+        result = successful_workflow()
+        corrupt(result)
+        monkeypatch.setattr(
+            engine,
+            "run_quality_workflow",
+            lambda *args, _result=result, **kwargs: _result,
+        )
+        monitor = engine.ContinuousMonitor(str(repository))
+
+        with pytest.raises(RuntimeError):
+            monitor.run_cycle()
+
+        assert monitor.state["last_successful_hash"] is None
+        assert monitor.state["completed_cycles"] == 0
+        assert not monitor.state_path.exists()
+        failed = read_events(monitor)[-1]
+        assert failed["status"] == "failed"
+        assert failed["tirion_tool_evidence"] is False
+        assert failed["tirion_verified_read_files"] == []
+
+
+def test_omega_evidence_is_still_required_for_monitor_success(
+    tmp_path,
+    monkeypatch,
+):
+    repository = create_repository(tmp_path)
+    result = successful_workflow()
+    result["omega_review"] = {
+        "status": "completed",
+        "structured": False,
+        "session_id": "test-session-123",
+        "exit_code": 0,
+        "review": {"summary": "", "structured": False},
+    }
+    monkeypatch.setattr(engine, "run_quality_workflow", lambda *a, **k: result)
+    monitor = engine.ContinuousMonitor(str(repository))
+
+    with pytest.raises(RuntimeError):
+        monitor.run_cycle()
+
+    assert monitor.state["last_successful_hash"] is None
+    assert monitor.state["completed_cycles"] == 0
+
+
 def test_failed_cycle_records_started_and_failed_events(
     tmp_path,
     monkeypatch,
@@ -289,6 +451,22 @@ def test_failed_cycle_records_started_and_failed_events(
                 "started_at": "2026-12-19T10:00:00+00:00",
                 "finished_at": "2026-12-19T10:00:05+00:00",
                 "parse_error": "Review was not structured",
+            },
+            "tirion_review": {
+                "status": "timed_out",
+                "structured": False,
+                "tool_evidence": False,
+                "session_id": "tirion-timeout-session",
+                "exit_code": None,
+                "duration_ms": 180000,
+                "started_at": "2026-12-19T09:59:00+00:00",
+                "finished_at": "2026-12-19T10:02:00+00:00",
+                "requested_files": ["src/example.py"],
+                "reviewed_files": [],
+                "missing_files": ["src/example.py"],
+                "review_output": "partial output",
+                "raw_output": "partial raw output",
+                "error": "Tirion timed out",
             },
         }
 
@@ -315,6 +493,11 @@ def test_failed_cycle_records_started_and_failed_events(
     assert failed["omega_duration_ms"] == 5000
     assert failed["omega_status"] == "failed"
     assert failed["omega_structured"] is False
+    assert failed["tirion_status"] == "timed_out"
+    assert failed["tirion_session_id"] == "tirion-timeout-session"
+    assert failed["tirion_missing_files"] == ["src/example.py"]
+    assert failed["tirion_review_output"] == "partial output"
+    assert failed["tirion_error"] == "Tirion timed out"
 
 
 def test_monitor_restores_persisted_state(tmp_path, monkeypatch):

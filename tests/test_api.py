@@ -1,3 +1,4 @@
+import json
 import subprocess
 from unittest.mock import patch
 
@@ -64,6 +65,62 @@ def test_scan_handles_timeout():
         "Repository validation timed out."
     )
 
+
+
+def test_monitor_history_endpoint_summarizes_real_events(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    event = {
+        "timestamp": "2026-12-21T10:00:02+00:00",
+        "status": "completed",
+        "cycle_id": "cycle-dashboard-1",
+        "workflow_status": "completed",
+        "tirion_status": "completed",
+        "tirion_exit_code": 0,
+        "tirion_source_handoff_evidence": True,
+        "omega_status": "completed",
+        "omega_exit_code": 0,
+        "omega_structured": True,
+        "omega_evidence": {
+            "review": {"summary": "No concrete correctness defect found."}
+        },
+        "sonarqube_evidence": {
+            "status": "completed",
+            "exit_code": 0,
+            "quality_gate_status": "PASSED",
+            "revision": "a" * 40,
+        },
+        "tirion_raw_output": "large private prompt should not be exposed",
+    }
+    (logs / "monitor_events.jsonl").write_text(
+        json.dumps(event) + "\nnot-json\n", encoding="utf-8"
+    )
+    (logs / "monitor_state.json").write_text(
+        json.dumps({"completed_cycles": 1}), encoding="utf-8"
+    )
+    monkeypatch.setattr(monitoring_manager, "repository_path", str(tmp_path))
+
+    response = client.get("/api/monitor/history?limit=10")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["repository"] == str(tmp_path.resolve())
+    assert body["event_count"] == 1
+    assert body["state"]["completed_cycles"] == 1
+    summary = body["events"][0]
+    assert summary["cycle_id"] == "cycle-dashboard-1"
+    assert summary["tirion_status"] == "completed"
+    assert summary["tirion_source_handoff_evidence"] is True
+    assert summary["omega_review_summary"] == "No concrete correctness defect found."
+    assert summary["sonarqube_quality_gate"] == "PASSED"
+    assert "tirion_raw_output" not in summary
+
+
+def test_dashboard_frontend_is_served():
+    response = client.get("/ui/")
+    assert response.status_code == 200
+    assert "NightOwl" in response.text
+    assert "/ui/app.js" in response.text
 
 
 def test_monitor_status_endpoint():

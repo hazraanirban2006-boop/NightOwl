@@ -907,5 +907,415 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
         self.assertIn("@github.com/org/repo.git", result)
 
 
+class TirionEditorExecutionTests(unittest.TestCase):
+    """Tests for run_tirion_remediation using mocked subprocess execution.
+
+    Never invokes a real Tirion process or Ollama model.
+    """
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.addCleanup(self.temp_dir.cleanup)
+        self.target_file = "src/sample.py"
+        self.task = "Apply a minimal fix to src/sample.py."
+        self.cli_path = str(self.root / "tirion.exe")
+
+    def _fake_proc(self, returncode, stdout=b"", stderr=b""):
+        proc = type("FakeProc", (), {})()
+        proc.returncode = returncode
+        proc.stdout = stdout
+        proc.stderr = stderr
+        return proc
+
+    def _valid_result_json(self, session_id="sess-tirion-001"):
+        return {
+            "schema_version": 1,
+            "session_id": session_id,
+            "outcome": {"status": "completed"},
+            "final_text": "Fixed the long function.",
+            "tools": {"calls": 1},
+            "usage": {
+                "turn": {
+                    "provider_requests": [{
+                        "lane": "task",
+                        "requested_provider": "ollama",
+                        "provider_profile": "ollama",
+                        "requested_model": "qwen2.5:3b",
+                        "response_accepted": True,
+                        "settlement": "settled",
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                    }]
+                }
+            },
+        }
+
+    def test_successful_execution_returns_completed_evidence(self):
+        stdout = json.dumps(self._valid_result_json()).encode("utf-8")
+        fake_proc = self._fake_proc(0, stdout=stdout, stderr=b"")
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", return_value=fake_proc):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file, timeout_seconds=60
+            )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["session_id"], "sess-tirion-001")
+        self.assertEqual(result["final_text"], "Fixed the long function.")
+        self.assertEqual(result["tool_calls"], 1)
+        self.assertEqual(result["task_requests"][0]["model"], "qwen2.5:3b")
+        self.assertIsNone(result["error"])
+        self.assertIsInstance(result["evidence"], dict)
+
+    def test_malformed_output_zero_exit_is_invalid_output(self):
+        fake_proc = self._fake_proc(0, stdout=b"not json", stderr=b"")
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", return_value=fake_proc):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "invalid_output")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("valid result JSON", result["error"])
+
+    def test_nonzero_exit_invalid_output_is_failed(self):
+        fake_proc = self._fake_proc(1, stdout=b"garbage", stderr=b"boom")
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", return_value=fake_proc):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["exit_code"], 1)
+
+    def test_timeout_returns_timed_out(self):
+        timeout_error = subprocess.TimeoutExpired(cmd="tirion", timeout=60)
+        timeout_error.stdout = b"partial"
+        timeout_error.stderr = b"killed"
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", side_effect=timeout_error):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file, timeout_seconds=60
+            )
+        self.assertEqual(result["status"], "timed_out")
+        self.assertIsNone(result["exit_code"])
+        self.assertIn("exceeded the bounded process timeout", result["error"])
+
+    def test_missing_executable_during_execution(self):
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", side_effect=FileNotFoundError("tirion")):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("Tirion CLI executable was not found", result["error"])
+
+    def test_cli_not_found_resolution(self):
+        with patch.object(tirion_editor, "resolve_tirion_cli", side_effect=FileNotFoundError("not on PATH")):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "unavailable")
+
+    def test_nonlocal_route_is_blocked(self):
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route",
+                             return_value="Tirion effective provider could not be verified as local Ollama."):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("provider could not be verified", result["error"])
+
+    def test_empty_task_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            tirion_editor.run_tirion_remediation("", str(self.root), self.target_file)
+
+    def test_invalid_target_file_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), "tests/test_sample.py"
+            )
+
+    def test_invalid_timeout_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file, timeout_seconds=0
+            )
+        with self.assertRaises(ValueError):
+            tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file, timeout_seconds="not-int"
+            )
+
+    def test_stdout_stderr_secret_redaction(self):
+        token = "synthetic-tirion-token-abcdef123456"
+        result_json = dict(self._valid_result_json())
+        stdout = (json.dumps(result_json) + "\nTOKEN=" + token).encode("utf-8")
+        fake_proc = self._fake_proc(0, stdout=stdout, stderr=b"")
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", return_value=fake_proc):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertNotIn(token, result["stdout"])
+        self.assertNotIn(token, result["output"])
+        self.assertIn("[REDACTED]", result["stdout"])
+
+    def test_session_id_mismatch_fails(self):
+        result_json = dict(self._valid_result_json(), session_id="sess-from-json")
+        stdout = json.dumps(result_json).encode("utf-8")
+        stderr = b"tirion: session sess-from-banner"
+        fake_proc = self._fake_proc(0, stdout=stdout, stderr=stderr)
+        with patch.object(tirion_editor, "resolve_tirion_cli", return_value=self.cli_path), \
+                patch.object(tirion_editor, "_preflight_local_route", return_value=None), \
+                patch.object(tirion_editor, "_execute_tirion", return_value=fake_proc):
+            result = tirion_editor.run_tirion_remediation(
+                self.task, str(self.root), self.target_file
+            )
+        self.assertEqual(result["status"], "failed")
+
+
+class LocalTaskRequestTests(unittest.TestCase):
+    """Tests for _local_task_requests result parsing."""
+
+    def test_valid_task_request(self):
+        result_json = {
+            "usage": {
+                "turn": {
+                    "provider_requests": [{
+                        "lane": "task",
+                        "requested_provider": "ollama",
+                        "provider_profile": "ollama",
+                        "requested_model": "qwen2.5:3b",
+                        "response_accepted": True,
+                        "settlement": "settled",
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                    }]
+                }
+            }
+        }
+        requests = tirion_editor._local_task_requests(result_json)
+        self.assertIsNotNone(requests)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["provider"], "ollama")
+        self.assertEqual(requests[0]["model"], "qwen2.5:3b")
+
+    def test_no_usage_key_returns_none(self):
+        self.assertIsNone(tirion_editor._local_task_requests({}))
+
+    def test_empty_provider_requests_returns_none(self):
+        result_json = {"usage": {"turn": {"provider_requests": []}}}
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+    def test_non_task_lane_is_skipped(self):
+        result_json = {
+            "usage": {
+                "turn": {
+                    "provider_requests": [
+                        {"lane": "memory_extraction", "requested_provider": "ollama",
+                         "provider_profile": "ollama", "requested_model": "qwen2.5:3b",
+                         "response_accepted": True, "settlement": "settled"},
+                        {"lane": "task", "requested_provider": "ollama",
+                         "provider_profile": "ollama", "requested_model": "qwen2.5:3b",
+                         "response_accepted": True, "settlement": "settled"},
+                    ]
+                }
+            }
+        }
+        requests = tirion_editor._local_task_requests(result_json)
+        self.assertIsNotNone(requests)
+        self.assertEqual(len(requests), 1)
+
+    def test_not_settled_returns_none(self):
+        result_json = {
+            "usage": {
+                "turn": {
+                    "provider_requests": [{
+                        "lane": "task", "requested_provider": "ollama",
+                        "provider_profile": "ollama", "requested_model": "qwen2.5:3b",
+                        "response_accepted": True, "settlement": "pending",
+                    }]
+                }
+            }
+        }
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+    def test_not_response_accepted_returns_none(self):
+        result_json = {
+            "usage": {
+                "turn": {
+                    "provider_requests": [{
+                        "lane": "task", "requested_provider": "ollama",
+                        "provider_profile": "ollama", "requested_model": "qwen2.5:3b",
+                        "response_accepted": False, "settlement": "settled",
+                    }]
+                }
+            }
+        }
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+    def test_wrong_model_returns_none(self):
+        result_json = {
+            "usage": {
+                "turn": {
+                    "provider_requests": [{
+                        "lane": "task", "requested_provider": "ollama",
+                        "provider_profile": "ollama", "requested_model": "qwen2.5-coder:3b",
+                        "response_accepted": True, "settlement": "settled",
+                    }]
+                }
+            }
+        }
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+    def test_too_many_task_requests_returns_none(self):
+        requests_list = []
+        for _ in range(tirion_editor.MAX_MODEL_REQUESTS + 1):
+            requests_list.append({
+                "lane": "task", "requested_provider": "ollama",
+                "provider_profile": "ollama", "requested_model": "qwen2.5:3b",
+                "response_accepted": True, "settlement": "settled",
+            })
+        result_json = {"usage": {"turn": {"provider_requests": requests_list}}}
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+    def test_non_dict_request_returns_none(self):
+        result_json = {"usage": {"turn": {"provider_requests": ["not a dict"]}}}
+        self.assertIsNone(tirion_editor._local_task_requests(result_json))
+
+
+class RemediationEdgeCaseTests(unittest.TestCase):
+    """Tests for run_bounded_remediation edge and failure paths."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = init_repo(Path(self.temp_dir.name) / "repo")
+        self.addCleanup(self.temp_dir.cleanup)
+
+    def decision_payload(self, **overrides):
+        payload = {
+            "applicable": True,
+            "rule_id": "NW001",
+            "target_file": "src/sample.py",
+            "finding_line": 1,
+            "summary": "Reduce the long function below 50 lines.",
+            "instructions": "Remove two statements without changing behavior.",
+        }
+        payload.update(overrides)
+        return payload
+
+    def _run_workflow(self, *, omega_result=None, tirion_result=None,
+                      tirion_side_effect=None, sonar_side_effect=None,
+                      test_result=None, rule_id="NW001", scan_issues=None):
+        if omega_result is None:
+            omega_result = synthetic_omega_result(self.decision_payload())
+        if tirion_result is None:
+            tirion_result = synthetic_tirion_result()
+        if tirion_side_effect is None:
+            def tirion_side_effect(task, workspace, target_file, timeout_seconds):
+                Path(workspace, *target_file.split("/")).write_text(
+                    SHORT_SOURCE, encoding="utf-8"
+                )
+                return tirion_result
+        if sonar_side_effect is None:
+            sonar_side_effect = synthetic_sonar_result
+        if test_result is None:
+            test_result = fake_test_verification
+
+        calls = {"omega": 0, "tirion": 0, "sonar": 0, "tests": 0}
+
+        def counting_omega(**kwargs):
+            calls["omega"] += 1
+            return omega_result
+        def counting_tirion(**kwargs):
+            calls["tirion"] += 1
+            return tirion_side_effect(**kwargs)
+        def counting_sonar(*args, **kwargs):
+            calls["sonar"] += 1
+            return sonar_side_effect(*args, **kwargs)
+        def counting_tests(*args, **kwargs):
+            calls["tests"] += 1
+            return test_result(*args, **kwargs)
+
+        original_scan = workflow.scan_repository
+        if scan_issues is not None:
+            workflow.scan_repository = lambda path: {
+                "quality_issues": scan_issues,
+                "files": [{"path": "src/sample.py", "language": "Python", "size_bytes": 100}],
+                "total_files": 1,
+                "language_counts": {},
+                "truncated": False,
+            }
+
+        try:
+            with patch.object(workflow, "run_omega_review", side_effect=counting_omega), \
+                    patch.object(workflow, "run_tirion_remediation", side_effect=counting_tirion), \
+                    patch.object(workflow, "run_sonarqube_cloud_analysis", side_effect=counting_sonar), \
+                    patch.object(workflow, "run_test_verification", side_effect=counting_tests):
+                result = workflow.run_bounded_remediation(
+                    str(self.root), rule_id,
+                    omega_timeout_seconds=1, tirion_timeout_seconds=1, test_timeout_seconds=1,
+                )
+        finally:
+            workflow.scan_repository = original_scan
+
+        return result, calls
+
+    def test_no_matching_finding_rejects_at_finding_selection(self):
+        result, calls = self._run_workflow(
+            scan_issues=[
+                {"rule_id": "NW004", "type": "correctness", "severity": "medium",
+                 "file": "src/sample.py", "line": 1, "message": "div by zero",
+                 "priority": "high", "priority_score": 70},
+            ]
+        )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["rejected_stage"], "finding_selection")
+        self.assertEqual(calls["omega"], 0)
+        self.assertEqual(calls["tirion"], 0)
+
+    def test_not_git_repo_rejects_at_preflight(self):
+        non_git = Path(self.temp_dir.name) / "not-a-repo"
+        non_git.mkdir()
+        result = workflow.run_bounded_remediation(str(non_git))
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["rejected_stage"], "preflight")
+
+    def test_omega_status_not_completed_rejects(self):
+        omega_result = {
+            "status": "failed", "exit_code": 1,
+            "session_id": "omega-failed", "duration_ms": 5,
+            "output": "Omega crashed",
+        }
+        result, calls = self._run_workflow(omega_result=omega_result)
+        self.assertEqual(result["rejected_stage"], "omega_decision")
+        self.assertEqual(calls["tirion"], 0)
+
+    def test_quality_gate_regression_rejects(self):
+        call_count = [0]
+
+        def sonar_before_pass_after_fail(repository, expected_revision):
+            call_count[0] += 1
+            result = synthetic_sonar_result(repository, expected_revision)
+            if call_count[0] == 2:
+                result["quality_gate_status"] = "FAILED"
+            return result
+
+        result, calls = self._run_workflow(
+            sonar_side_effect=sonar_before_pass_after_fail
+        )
+        self.assertEqual(result["rejected_stage"], "sonarqube_after")
+        self.assertFalse(result["sonarqube"]["quality_gate_not_regressed"])
+        self.assertTrue(result["cleanup"]["branch_preserved"])
+
+
 if __name__ == "__main__":
     unittest.main()

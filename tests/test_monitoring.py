@@ -181,6 +181,26 @@ def test_first_cycle_runs_workflow_and_saves_state(
     assert monitor.state_path.exists()
 
 
+def test_monitor_passes_enable_remediation_false_to_workflow(
+    tmp_path, monkeypatch
+):
+    """Monitoring cycles must explicitly keep remediation disabled."""
+    repository = create_repository(tmp_path)
+    captured_kwargs = []
+
+    def fake_workflow(*args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return successful_workflow()
+
+    monkeypatch.setattr(engine, "run_quality_workflow", fake_workflow)
+
+    monitor = engine.ContinuousMonitor(str(repository))
+    monitor.run_cycle()
+
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0].get("enable_remediation") is False
+
+
 def test_completed_cycle_records_audit_metadata(
     tmp_path,
     monkeypatch,

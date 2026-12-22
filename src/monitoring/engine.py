@@ -609,7 +609,9 @@ class ContinuousMonitor:
         completion_recorded = False
 
         try:
-            result = run_quality_workflow(str(self.repository))
+            result = run_quality_workflow(
+                str(self.repository), enable_remediation=False
+            )
 
             omega_review = result.get("omega_review", {})
             tirion_review = result.get("tirion_review", {})

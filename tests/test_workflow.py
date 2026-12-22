@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
 
 from src.agents.evidence import calculate_source_manifest_digest
 from src.agents.evidence import validate_omega_evidence
@@ -88,6 +89,31 @@ def synthetic_sonarqube_result():
     }
 
 
+def synthetic_remediation_result(
+    *,
+    accepted=False,
+    status=None,
+    rejected_stage="finding_selection",
+    rejection_reasons=None,
+):
+    """Build synthetic remediation evidence; never runs live remediation."""
+    return {
+        "schema_version": 1,
+        "workflow": "nightowl-bounded-remediation",
+        "run_id": "20260101T000004Z-synthetic",
+        "status": status or ("accepted" if accepted else "rejected"),
+        "accepted": accepted,
+        "rejected_stage": None if accepted else rejected_stage,
+        "rejection_reasons": (
+            []
+            if accepted
+            else (rejection_reasons if rejection_reasons is not None else ["No supported finding."])
+        ),
+        "finding_source": None,
+        "original_working_tree_untouched": True,
+    }
+
+
 class WorkflowEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.scan = {
@@ -99,6 +125,7 @@ class WorkflowEvidenceTests(unittest.TestCase):
             "truncated": False,
         }
         self.calls = []
+        self.remediation_calls = []
         workflow.scan_repository = lambda path: self.scan
         workflow.generate_quality_report = lambda result: {"scan_summary": {"total_issues": 0}}
         workflow.run_tirion_task = lambda **kwargs: (
@@ -114,6 +141,10 @@ class WorkflowEvidenceTests(unittest.TestCase):
             "ready": True, "status": "ready",
             "revision": "a" * 40, "project_key": "nightowl-synthetic",
         }
+        workflow.run_bounded_remediation = lambda *args, **kwargs: (
+            self.remediation_calls.append((args, kwargs))
+            or synthetic_remediation_result()
+        )
 
     def tearDown(self):
         from importlib import reload
@@ -489,6 +520,174 @@ class WorkflowEvidenceTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Invalid repository"):
             run_quality_workflow("invalid-repo")
+
+    def test_accepted_remediation_evidence_is_recorded_after_sonarqube(self):
+        accepted = synthetic_remediation_result(accepted=True)
+        order = []
+
+        def fake_sonar(*args, **kwargs):
+            order.append("sonarqube")
+            return synthetic_sonarqube_result()
+
+        def fake_remediation(*args, **kwargs):
+            order.append("remediation")
+            self.remediation_calls.append((args, kwargs))
+            return accepted
+
+        workflow.run_sonarqube_cloud_analysis = fake_sonar
+        workflow.run_bounded_remediation = fake_remediation
+        result = run_quality_workflow("sample-repo", enable_remediation=True)
+
+        self.assertEqual(order, ["sonarqube", "remediation"])
+        self.assertEqual(self.remediation_calls, [(("sample-repo",), {"rule_id": "NW001"})])
+        self.assertEqual(result["remediation"], accepted)
+        self.assertEqual(result["workflow"]["status"], "completed")
+        self.assertEqual(
+            result["workflow"]["stages"][-2:],
+            ["sonarqube_cloud_quality_gate", "bounded_remediation_accepted"],
+        )
+        self.assertTrue(result["evidence_validation"]["sonarqube_valid"])
+
+    def test_rejected_remediation_evidence_preserves_workflow_and_sonar_gate(self):
+        rejected = synthetic_remediation_result(
+            accepted=False,
+            rejected_stage="diff_safety",
+            rejection_reasons=["Candidate diff changed AST semantics."],
+        )
+        workflow.run_bounded_remediation = lambda *args, **kwargs: (
+            self.remediation_calls.append((args, kwargs)) or rejected
+        )
+        result = run_quality_workflow("sample-repo", enable_remediation=True)
+
+        self.assertEqual(self.remediation_calls, [(("sample-repo",), {"rule_id": "NW001"})])
+        self.assertEqual(result["remediation"], rejected)
+        self.assertFalse(result["remediation"]["accepted"])
+        self.assertEqual(result["workflow"]["status"], "completed")
+        self.assertEqual(
+            result["workflow"]["stages"][-2:],
+            ["sonarqube_cloud_quality_gate", "bounded_remediation_rejected"],
+        )
+        self.assertTrue(result["evidence_validation"]["sonarqube_valid"])
+        self.assertEqual(result["sonarqube"]["quality_gate_status"], "PASSED")
+
+    def test_remediation_exception_records_error_without_invalidating_sonar(self):
+        def failing_remediation(*args, **kwargs):
+            self.remediation_calls.append((args, kwargs))
+            raise RuntimeError("synthetic remediation crash")
+
+        workflow.run_bounded_remediation = failing_remediation
+        result = run_quality_workflow("sample-repo", enable_remediation=True)
+
+        self.assertEqual(self.remediation_calls, [(("sample-repo",), {"rule_id": "NW001"})])
+        self.assertEqual(result["remediation"]["status"], "error")
+        self.assertFalse(result["remediation"]["accepted"])
+        self.assertIn("RuntimeError: synthetic remediation crash", result["remediation"]["error"])
+        self.assertEqual(result["workflow"]["status"], "completed")
+        self.assertEqual(
+            result["workflow"]["stages"][-2:],
+            ["sonarqube_cloud_quality_gate", "bounded_remediation_error"],
+        )
+        self.assertTrue(result["evidence_validation"]["sonarqube_valid"])
+        self.assertEqual(result["sonarqube"]["quality_gate_status"], "PASSED")
+
+    def test_remediation_non_dict_result_records_error_without_invalidating_sonar(self):
+        workflow.run_bounded_remediation = lambda *args, **kwargs: (
+            self.remediation_calls.append((args, kwargs)) or "not-a-dict"
+        )
+        result = run_quality_workflow("sample-repo", enable_remediation=True)
+
+        self.assertEqual(self.remediation_calls, [(("sample-repo",), {"rule_id": "NW001"})])
+        self.assertEqual(result["remediation"]["status"], "error")
+        self.assertFalse(result["remediation"]["accepted"])
+        self.assertIn("str", result["remediation"]["error"])
+        self.assertEqual(result["workflow"]["status"], "completed")
+        self.assertEqual(
+            result["workflow"]["stages"][-2:],
+            ["sonarqube_cloud_quality_gate", "bounded_remediation_error"],
+        )
+        self.assertTrue(result["evidence_validation"]["sonarqube_valid"])
+
+    def test_remediation_not_invoked_when_earlier_stage_or_sonar_fails(self):
+        invalid_omega = {
+            "structured": True,
+            "summary": "Synthetic review",
+            "files_reviewed": ["src/unrelated.py"],
+            "findings": [],
+            "recommendations": [],
+        }
+        cases = (
+            (
+                "sonarqube_preflight",
+                "sonarqube_preflight",
+                lambda *a, **k: {"ready": False, "status": "blocked", "error": "missing"},
+            ),
+            (
+                "tirion_review",
+                "run_tirion_task",
+                lambda **k: synthetic_tirion_result(status="failed"),
+            ),
+            (
+                "omega_code_review",
+                "run_omega_review",
+                lambda **k: {"status": "failed", "exit_code": 1, "output": "boom"},
+            ),
+            (
+                "agent_evidence_validation",
+                "run_omega_review",
+                lambda **k: synthetic_omega_result(invalid_omega),
+            ),
+            (
+                "sonarqube_cloud_quality_gate",
+                "run_sonarqube_cloud_analysis",
+                lambda *a, **k: {**synthetic_sonarqube_result(), "quality_gate_status": "FAILED"},
+            ),
+        )
+        for expected_stage, attr, replacement in cases:
+            with self.subTest(failed_stage=expected_stage):
+                self.remediation_calls.clear()
+                with patch.object(workflow, attr, side_effect=replacement):
+                    result = run_quality_workflow("sample-repo")
+                self.assertEqual(result["workflow"]["status"], "failed")
+                self.assertEqual(result["workflow"]["failed_stage"], expected_stage)
+                self.assertEqual(self.remediation_calls, [])
+                self.assertNotIn("remediation", result)
+
+    def test_remediation_not_called_by_default(self):
+        """Remediation must not execute when enable_remediation is not passed."""
+        self.remediation_calls.clear()
+        result = run_quality_workflow("sample-repo")
+        self.assertEqual(self.remediation_calls, [])
+        self.assertEqual(result["remediation"]["status"], "skipped")
+        self.assertFalse(result["remediation"]["accepted"])
+        self.assertEqual(result["remediation"]["rejected_stage"], None)
+        self.assertEqual(
+            result["workflow"]["stages"][-1], "bounded_remediation_skipped"
+        )
+        self.assertEqual(result["workflow"]["status"], "completed")
+
+    def test_remediation_skipped_records_explicit_status_and_stage(self):
+        """A disabled remediation records an explicit skipped status and stage."""
+        result = run_quality_workflow("sample-repo")
+        self.assertEqual(result["remediation"]["status"], "skipped")
+        self.assertFalse(result["remediation"]["accepted"])
+        self.assertIn("bounded_remediation_skipped", result["workflow"]["stages"])
+
+    def test_remediation_called_exactly_once_when_enabled(self):
+        """Remediation must execute exactly once when explicitly enabled."""
+        call_count = 0
+
+        def counting_remediation(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return synthetic_remediation_result(accepted=True)
+
+        workflow.run_bounded_remediation = counting_remediation
+        result = run_quality_workflow("sample-repo", enable_remediation=True)
+        self.assertEqual(call_count, 1)
+        self.assertTrue(result["remediation"]["accepted"])
+        self.assertEqual(
+            result["workflow"]["stages"][-1], "bounded_remediation_accepted"
+        )
 
 
 if __name__ == "__main__":

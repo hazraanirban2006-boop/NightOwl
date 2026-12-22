@@ -15,6 +15,7 @@ from src.quality.sonarqube import (
     sonarqube_preflight,
     validate_sonarqube_evidence,
 )
+from src.remediation.workflow import run_bounded_remediation
 from src.reporting.report import generate_quality_report
 
 
@@ -253,8 +254,16 @@ def run_structured_tirion_review(workspace: str, files: list[dict]) -> dict:
 
 def run_quality_workflow(
     repository_path: str,
+    *,
+    enable_remediation: bool = False,
 ) -> dict:
-    """Execute NightOwl's repository quality workflow."""
+    """Execute NightOwl's repository quality workflow.
+
+    Remediation is disabled by default and only runs when
+    ``enable_remediation=True`` is explicitly passed. Monitoring cycles
+    never enable remediation unless a separately authorized configuration
+    does so.
+    """
 
     scan_result = scan_repository(repository_path)
     quality_report = generate_quality_report(scan_result)
@@ -432,6 +441,55 @@ def run_quality_workflow(
             "stages": stages,
         }
         return quality_report
+
+    if enable_remediation:
+        try:
+            remediation = run_bounded_remediation(
+                scan_result["repository_path"],
+                rule_id="NW001",
+            )
+        except Exception as error:
+            remediation = {
+                "workflow": "nightowl-bounded-remediation",
+                "status": "error",
+                "accepted": False,
+                "rejected_stage": None,
+                "rejection_reasons": [],
+                "error": f"{type(error).__name__}: {error}",
+            }
+            stages.append("bounded_remediation_error")
+        else:
+            if isinstance(remediation, dict) and remediation.get("accepted") is True:
+                stages.append("bounded_remediation_accepted")
+            elif isinstance(remediation, dict):
+                stages.append("bounded_remediation_rejected")
+            else:
+                remediation = {
+                    "workflow": "nightowl-bounded-remediation",
+                    "status": "error",
+                    "accepted": False,
+                    "rejected_stage": None,
+                    "rejection_reasons": [],
+                    "error": (
+                        "Remediation returned unexpected type: "
+                        f"{type(remediation).__name__}."
+                    ),
+                }
+                stages.append("bounded_remediation_error")
+        quality_report["remediation"] = remediation
+    else:
+        quality_report["remediation"] = {
+            "workflow": "nightowl-bounded-remediation",
+            "status": "skipped",
+            "accepted": False,
+            "rejected_stage": None,
+            "rejection_reasons": [],
+            "reason": (
+                "Remediation is disabled by default; enable with "
+                "enable_remediation=True."
+            ),
+        }
+        stages.append("bounded_remediation_skipped")
 
     quality_report["workflow"] = {
         "name": "nightowl-quality-workflow",

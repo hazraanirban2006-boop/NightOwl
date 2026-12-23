@@ -1,0 +1,93 @@
+2026-12-21T11:34:51.161Z INFO Unattended monitor starting: repository=C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3 interval_seconds=300 review_interval_seconds=1800 duration_hours=6.0
+2026-12-21T11:34:51.161Z INFO NightOwl continuous monitoring started.
+2026-12-21T11:34:51.161Z INFO Repository process lock acquired: C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3
+2026-12-21T11:40:59.743Z ERROR Monitoring cycle failed.
+Traceback (most recent call last):
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 823, in run
+    result = self.run_cycle()
+             ^^^^^^^^^^^^^^^^
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 739, in run_cycle
+    raise RuntimeError(
+RuntimeError: Quality workflow failed at tirion_review. tirion_error: agent error: interrupted by termination signal (SIGTERM); tirion_evidence_error: Tirion status must be completed
+2026-12-21T11:51:49.238Z INFO Monitoring cycle: completed
+2026-12-21T11:56:49.411Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:01:49.528Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:06:49.698Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:11:49.834Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:16:49.972Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:30:17.034Z INFO Monitoring cycle: completed
+2026-12-21T12:35:17.186Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:40:17.260Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:45:17.328Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:50:17.388Z INFO Monitoring cycle: heartbeat
+2026-12-21T12:55:17.454Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:08:59.220Z INFO Monitoring cycle: completed
+2026-12-21T13:13:59.312Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:18:59.376Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:23:59.428Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:28:59.495Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:33:59.567Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:47:07.447Z INFO Monitoring cycle: completed
+2026-12-21T13:52:07.515Z INFO Monitoring cycle: heartbeat
+2026-12-21T13:57:07.550Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:02:07.608Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:07:07.648Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:12:07.708Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:26:42.543Z INFO Monitoring cycle: completed
+2026-12-21T14:31:42.757Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:36:42.988Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:41:43.068Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:46:43.286Z INFO Monitoring cycle: heartbeat
+2026-12-21T14:51:43.521Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:06:36.587Z INFO Monitoring cycle: completed
+2026-12-21T15:11:36.813Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:16:37.080Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:21:37.339Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:26:37.511Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:31:37.584Z INFO Monitoring cycle: heartbeat
+2026-12-21T15:42:43.229Z ERROR Monitoring cycle failed.
+Traceback (most recent call last):
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 823, in run
+    result = self.run_cycle()
+             ^^^^^^^^^^^^^^^^
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 739, in run_cycle
+    raise RuntimeError(
+RuntimeError: Quality workflow failed at tirion_review. tirion_error: agent error: interrupted by termination signal (SIGTERM); tirion_evidence_error: Tirion status must be completed
+2026-12-21T15:53:49.558Z ERROR Monitoring cycle failed.
+Traceback (most recent call last):
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 823, in run
+    result = self.run_cycle()
+             ^^^^^^^^^^^^^^^^
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 739, in run_cycle
+    raise RuntimeError(
+RuntimeError: Quality workflow failed at tirion_review. tirion_error: agent error: interrupted by termination signal (SIGTERM); tirion_evidence_error: Tirion status must be completed
+2026-12-21T16:05:01.431Z ERROR Monitoring cycle failed.
+Traceback (most recent call last):
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 823, in run
+    result = self.run_cycle()
+             ^^^^^^^^^^^^^^^^
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 739, in run_cycle
+    raise RuntimeError(
+RuntimeError: Quality workflow failed at tirion_review. tirion_error: agent error: interrupted by termination signal (SIGTERM); tirion_evidence_error: Tirion status must be completed
+2026-12-21T16:16:11.474Z ERROR Monitoring cycle failed.
+Traceback (most recent call last):
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 823, in run
+    result = self.run_cycle()
+             ^^^^^^^^^^^^^^^^
+  File "C:\Users\ANIRBAN\NightOwl-worktree\logs\frozen-validation-v3\src\monitoring\engine.py", line 739, in run_cycle
+    raise RuntimeError(
+RuntimeError: Quality workflow failed at tirion_review. tirion_error: agent error: interrupted by termination signal (SIGTERM); tirion_evidence_error: Tirion status must be completed
+2026-12-21T16:30:53.355Z INFO Monitoring cycle: completed
+2026-12-21T16:35:53.574Z INFO Monitoring cycle: heartbeat
+2026-12-21T16:40:53.776Z INFO Monitoring cycle: heartbeat
+2026-12-21T16:45:54.018Z INFO Monitoring cycle: heartbeat
+2026-12-21T16:50:54.165Z INFO Monitoring cycle: heartbeat
+2026-12-21T16:55:54.282Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:09:45.806Z INFO Monitoring cycle: completed
+2026-12-21T17:14:45.893Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:19:45.972Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:24:46.045Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:29:46.133Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:34:46.211Z INFO Monitoring cycle: heartbeat
+2026-12-21T17:34:50.959Z INFO NightOwl monitoring stopped.
+2026-12-21T17:34:50.965Z INFO Unattended monitor process exiting.
